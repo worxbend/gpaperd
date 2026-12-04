@@ -176,6 +176,37 @@ async fn cut_off_file_that_rests_is_undecodable() {
     assert_undecodable(&verdict);
 }
 
+/// `tiny.jpg` cut inside its scan, modified just now. glycin decodes it
+/// without an error: the missing blocks come out grey.
+fn cut_off_jpeg(dir: &TempDir) -> PathBuf {
+    let jpeg = fs::read(fixture("tiny.jpg")).expect("read fixture");
+    let cut_off = dir.path().join("cut.jpg");
+    fs::write(&cut_off, &jpeg[..jpeg.len() - 4]).expect("write cut-off copy");
+    cut_off
+}
+
+#[tokio::test]
+async fn cut_off_jpeg_that_was_just_written_is_truncated() {
+    let truncated = verdict_here(Err(BadReason::Truncated));
+    let dir = TempDir::new().expect("temp dir");
+    let copying = cut_off_jpeg(&dir);
+
+    let verdict = prober().check(&copying, DEFAULT_MAX_PIXELS).await;
+
+    assert_eq!(verdict, truncated);
+}
+
+#[tokio::test]
+async fn cut_off_jpeg_that_rests_is_undecodable() {
+    let dir = TempDir::new().expect("temp dir");
+    let cut_off = cut_off_jpeg(&dir);
+    set_mtime(&cut_off, an_hour_ago());
+
+    let verdict = prober().check(&cut_off, DEFAULT_MAX_PIXELS).await;
+
+    assert_undecodable(&verdict);
+}
+
 #[tokio::test]
 async fn corrupt_file_is_undecodable() {
     let dir = TempDir::new().expect("temp dir");

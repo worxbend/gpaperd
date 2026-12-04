@@ -10,7 +10,7 @@ use gpaperd_core::catalog::{BadReason, FileId, FsChange, ItemId, LocalFile};
 use gpaperd_core::config::{
     Config, ConfigError, EmptyStylePolicy, ExternalChangePolicy, Order, Source,
 };
-use gpaperd_core::control::{Command, HISTORY_LEN, Reply, ReplyId};
+use gpaperd_core::control::{Command, HISTORY_LEN, Reply, ReplyId, StyleTarget};
 use gpaperd_core::event::{
     BackgroundKeys, Effect, Event, Fired, GnomeEvent, HookEvent, HookRun, Method, Pause,
     ScreenLock, SlotWrite,
@@ -109,6 +109,9 @@ pub struct Daemon<'a> {
     /// The styles that the `pause` policy stopped, because something else
     /// took their key. Saved state: a restart does not end it.
     taken: PerStyle<bool>,
+    /// `Restore` gave the key back, and no resume or write has taken it
+    /// since. Saved state: a restart does not end it.
+    handed_back: PerStyle<bool>,
     /// When `reassert-now` may write a taken key back, at the earliest.
     /// `None` once the daemon saw that time pass: a clock that goes back
     /// later does not bring the wait back.
@@ -121,6 +124,8 @@ pub struct Daemon<'a> {
     /// The style left the screen while its republish was unanswered: the
     /// write may have landed unwatched.
     hidden_while_refreshing: PerStyle<bool>,
+    /// The keys as GNOME last reported them to the daemon.
+    reported: BackgroundKeys,
     /// Foreign wallpapers written to the keys so far.
     foreign_wallpapers: u64,
     /// The saved state from before the step in progress.
@@ -205,10 +210,12 @@ impl<'a> Daemon<'a> {
             disabled: PerStyle::default(),
             holds_key: PerStyle::default(),
             taken: PerStyle::default(),
+            handed_back: PerStyle::default(),
             reassert_after: PerStyle::default(),
             write_back_due: PerStyle::default(),
             refresh_from: at(0),
             hidden_while_refreshing: PerStyle::default(),
+            reported: user_keys(),
             foreign_wallpapers: 0,
             unanswered: VecDeque::new(),
             tried: PerStyle::default(),
@@ -268,6 +275,11 @@ impl<'a> Daemon<'a> {
         self.original_keys = state_file
             .as_ref()
             .and_then(|saved| saved.original_keys.clone());
+        let saved_key_uris = PerStyle::from_fn(|style| {
+            let saved = state_file.as_ref()?;
+            let saved = &saved.styles[style];
+            Some((saved.key_uri.clone()?, saved.key_uri_before.clone()))
+        });
         let files = PerStyle::from_fn(|style| self.told[style].as_ref().map(local_files));
         self.model = new_model(&self.config, files, boot.seed, state_file);
         self.visible = boot.visible;
@@ -285,7 +297,7 @@ impl<'a> Daemon<'a> {
         self.waiting.clear();
         self.stepping_back.clear();
         self.setting.clear();
-        self.find_keys(boot);
+        self.find_keys(boot, &saved_key_uris);
         self.refresh_from = self.now() + HIDDEN_REFRESH_DELAY;
         let keys = self.gnome_keys();
         // Keys left on the slots are the daemon's, not the user's originals.
@@ -311,8 +323,13 @@ impl<'a> Daemon<'a> {
     }
 
     /// A run starts: what it can do with each key, and what it knows of the
-    /// key from the start.
-    fn find_keys(&mut self, boot: &Boot) {
+    /// key from the start. `saved_key_uris` is what the last run saved that
+    /// each key held, and what it held before that write.
+    fn find_keys(
+        &mut self,
+        boot: &Boot,
+        saved_key_uris: &PerStyle<Option<(String, Option<String>)>>,
+    ) {
         self.has_dark_key = boot.has_dark_key;
         self.locked = boot.locked;
         self.forget_write_backs();
@@ -328,9 +345,36 @@ impl<'a> Daemon<'a> {
             // The slot URI counts as the daemon's own write when the key is
             // locked on it, when the last run was paused by an external
             // change, and when the user paused it with the key on the slot.
-            let kept_by_user = self.is_user_paused(style) && names_slot;
-            self.holds_key[style] =
-                !self.disabled[style] && (self.locked[style] || was_taken || kept_by_user);
+            // A key that a restore handed back stays the user's, whatever
+            // it holds.
+            let kept_by_user = self.is_user_paused(style) && names_slot && !self.handed_back[style];
+            // A key that no longer holds what the last run saved was taken
+            // while no daemon ran: an external change, as during a run.
+            let saved = saved_key_uris[style].as_ref();
+            // A key that still holds the value from before the saved write
+            // is that write cut off by a kill, not a change.
+            let is_changed_since_saved = !names_slot
+                && saved.is_some_and(|(uri, before)| {
+                    let key = self.key(style);
+                    key != Some(uri.as_str()) && key != before.as_deref()
+                });
+            let taken_while_stopped = !self.disabled[style] && is_changed_since_saved;
+            self.holds_key[style] = !self.disabled[style]
+                && (self.locked[style] || was_taken || kept_by_user || taken_while_stopped);
+            if taken_while_stopped {
+                self.follow_external_change(style);
+            }
+        }
+    }
+
+    /// What `on_external_change` makes of a change to `style`'s key.
+    fn follow_external_change(&mut self, style: Style) {
+        match self.config.general.on_external_change {
+            ExternalChangePolicy::Pause => self.taken[style] = true,
+            ExternalChangePolicy::ReassertNow => {
+                self.reassert_after[style] = Some(self.now() + REASSERT_DELAY);
+            }
+            ExternalChangePolicy::ReassertNextTick => {}
         }
     }
 
@@ -360,6 +404,31 @@ impl<'a> Daemon<'a> {
             Style::Light => self.keys.picture_uri = uri,
             Style::Dark => self.keys.picture_uri_dark = Some(uri),
         }
+    }
+
+    /// Whether GNOME last reported `style`'s key to name its slot, so the
+    /// shell watches the slot.
+    fn watches_slot(&self, style: Style) -> bool {
+        self.reported.uri(style) == Some(slot_uris()[style].as_str())
+    }
+
+    /// Follows what GNOME reports of the keys in `event`. A visible key that
+    /// moves onto its slot puts the refresh of a dirty slot off: the shell
+    /// only starts to watch the slot now.
+    fn hear_keys(&mut self, event: &Event) {
+        let keys = match event {
+            Event::Started { gnome, .. } => &gnome.keys,
+            Event::Gnome(GnomeEvent::KeysChanged(keys)) => keys,
+            _ => return,
+        };
+        let style = self.visible;
+        let slot_uri = slot_uris()[style].clone();
+        let is_newly_named =
+            keys.uri(style) == Some(slot_uri.as_str()) && !self.watches_slot(style);
+        if is_newly_named && matches!(event, Event::Gnome(_)) {
+            self.refresh_from = self.now() + HIDDEN_REFRESH_DELAY;
+        }
+        self.reported = keys.clone();
     }
 
     /// The keys as this run's GNOME reports them.
@@ -522,13 +591,16 @@ impl<'a> Daemon<'a> {
             }
             _ => {}
         }
-        if let Command::Resume(target) = command {
-            // A resume ends an external-change pause and writes that key
-            // back at once.
-            for style in target.styles(self.visible) {
-                self.taken[style] = false;
-                self.reassert_after[style] = None;
-            }
+        let resumed = match command {
+            Command::Resume(target) => self.styles_to_resume(target),
+            _ => Vec::new(),
+        };
+        // A resume ends an external-change pause and writes that key back
+        // at once.
+        for &style in &resumed {
+            self.taken[style] = false;
+            self.handed_back[style] = false;
+            self.reassert_after[style] = None;
         }
         self.send(Event::Control {
             id: ReplyId(id),
@@ -540,8 +612,8 @@ impl<'a> Daemon<'a> {
                     prop_assert!(self.is_user_paused(style), "{style} was not paused");
                 }
             }
-            Command::Resume(target) => {
-                for style in target.styles(self.visible) {
+            Command::Resume(_) => {
+                for &style in &resumed {
                     prop_assert!(
                         !self.is_user_paused(style) && !self.is_paused(style),
                         "{style} was not resumed"
@@ -565,6 +637,21 @@ impl<'a> Daemon<'a> {
             "{command:?} was not answered at once"
         );
         Ok(())
+    }
+
+    /// The styles that a resume of `target` ends. `Visible` also ends the
+    /// hidden style's stop when a restore or an external change caused it,
+    /// as both stop the two styles at once; not the user's own pause.
+    fn styles_to_resume(&self, target: StyleTarget) -> Vec<Style> {
+        let mut styles = target.styles(self.visible);
+        let hidden = self.visible.other();
+        let is_changed = self.taken[hidden] || self.reassert_after[hidden].is_some();
+        let stopped_for_both =
+            self.handed_back[hidden] || (is_changed && !self.is_user_paused(hidden));
+        if target == StyleTarget::Visible && stopped_for_both {
+            styles.push(hidden);
+        }
+        styles
     }
 
     /// Writes the original keys back for `Restore`, as GNOME does: a locked
@@ -608,13 +695,7 @@ impl<'a> Daemon<'a> {
         let wallpaper = format!("file:///elsewhere/{}.jpg", self.foreign_wallpapers);
         self.set_key(style, wallpaper);
         if was_the_daemons {
-            match self.config.general.on_external_change {
-                ExternalChangePolicy::Pause => self.taken[style] = true,
-                ExternalChangePolicy::ReassertNow => {
-                    self.reassert_after[style] = Some(self.now() + REASSERT_DELAY);
-                }
-                ExternalChangePolicy::ReassertNextTick => {}
-            }
+            self.follow_external_change(style);
         }
         self.send(keys_changed(self.gnome_keys()))?;
         prop_assert!(
@@ -842,9 +923,11 @@ impl<'a> Daemon<'a> {
                 };
                 // A failure spends the mark, and so does a success that was
                 // on screen all along. Otherwise the write may have landed
-                // unwatched: the mark stays for the next refresh.
+                // unwatched: the mark stays for the next refresh. So it does
+                // while the key names another file.
                 let was_hidden = mem::take(&mut self.hidden_while_refreshing[style]);
-                let keeps_mark = result.is_ok() && (style != self.visible || was_hidden);
+                let is_unwatched = style != self.visible || !self.watches_slot(style);
+                let keeps_mark = result.is_ok() && (is_unwatched || was_hidden);
                 self.send(Event::Republished { style, result })?;
                 let is_dirty = self.model.persisted().styles[style].dirty_while_hidden;
                 prop_assert_eq!(is_dirty, keeps_mark, "the {} refresh answer", style);
@@ -1103,6 +1186,7 @@ impl<'a> Daemon<'a> {
     fn step_checked(&mut self, event: Event) -> Result<bool, TestCaseError> {
         let now = self.now();
         self.end_waits();
+        self.hear_keys(&event);
         self.before = self.model.persisted();
         let effects = step(&mut self.model, now, event.clone());
         self.replied_in_step = effects
@@ -1183,7 +1267,10 @@ impl<'a> Daemon<'a> {
     fn awaits_refresh(&self) -> bool {
         let style = self.visible;
         let saved = &self.model.persisted().styles[style];
-        let is_slot_shown = saved.slot.is_some() && !saved.paused && !self.disabled[style];
+        let is_slot_shown = saved.slot.is_some()
+            && !saved.paused
+            && !self.disabled[style]
+            && self.watches_slot(style);
         saved.dirty_while_hidden && is_slot_shown && self.is_idle(style)
     }
 
@@ -1325,6 +1412,7 @@ impl<'a> Daemon<'a> {
                 // The keys are the user's until `Resume`.
                 for style in Style::ALL {
                     self.holds_key[style] = false;
+                    self.handed_back[style] = true;
                     self.taken[style] = false;
                     self.reassert_after[style] = None;
                     self.write_back_due[style] = false;
@@ -1462,6 +1550,7 @@ impl<'a> Daemon<'a> {
             "the {style} key was written back too soon"
         );
         self.write_back_due[style] = false;
+        self.handed_back[style] = false;
         self.set_key(style, uri.to_owned());
         self.holds_key[style] = true;
         Ok(())
@@ -1749,9 +1838,10 @@ fn a_missing_key_keeps_the_saved_uri_for_persist() {
         key_uri: Some(saved_uri.clone()),
         ..StylePersisted::default()
     };
+    // Light saved no URI: its key is the user's, and no external change.
     let mut model = restored(
         PerStyle {
-            light: style.clone(),
+            light: StylePersisted::default(),
             dark: style,
         },
         PerStyle::default(),

@@ -14,7 +14,7 @@ use crate::support::{
     DEADLINE, World, alphabetical, armed, at, changed, count, dark_folder_starts_broken,
     foreign_slot, found, id, init, is_publish, is_ready, is_set_keys, is_watch, keys_pointed,
     light_showing, probed, published, reported, running_world, scanned, six_shuffled, started,
-    switch_to, two_folders, unscanned, user_keys,
+    switch_to, two_folders, unscanned,
 };
 
 const LIGHT: [&str; 3] = ["/l/a.jpg", "/l/b.jpg", "/l/c.jpg"];
@@ -195,7 +195,7 @@ fn an_overdue_rotation_is_not_published_once_its_style_left_the_screen() {
     let at_start = step(
         &mut second.model,
         at(5000),
-        started(Style::Light, user_keys(), slots),
+        started(Style::Light, second.keys.clone(), slots),
     );
     step(&mut second.model, at(5001), switch_to(Style::Dark));
     let after_probe = step(&mut second.model, at(5002), probe_passed);

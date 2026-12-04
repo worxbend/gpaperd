@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpaperd_core::catalog::ItemId;
+use gpaperd_core::catalog::{ItemId, redacted_url};
 use gpaperd_core::event::FetchOutcome;
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
@@ -42,7 +42,7 @@ use reqwest::header::{
 };
 use reqwest::{Response, StatusCode, redirect};
 use tokio::sync::Semaphore;
-use url::{Position, Url};
+use url::Url;
 
 use crate::cache::{BlobDraft, Cache, Meta};
 use crate::probe::{self, HEADER_LEN, ImageFormat};
@@ -417,9 +417,10 @@ impl Fetcher {
                 FetchOutcome::NotModified
             }
             Answer::Gone(status) => {
+                let kept = known.what_stays();
                 self.write_meta(url, known, |meta| {
                     if !meta.gone {
-                        tracing::warn!(url = %redacted(url), %status, "remote image is gone: the cached copy stays");
+                        tracing::warn!(url = %redacted(url), %status, "remote image is gone: {kept}");
                     }
                     meta.gone = true;
                     meta.last_error = Some(format!("HTTP {status}"));
@@ -433,7 +434,8 @@ impl Fetcher {
     /// Keeps the cached blob and does not arm a retry. `NotModified` is the
     /// outcome the core already treats that way; `Gone` is only `404` and `410`.
     async fn refused(&self, url: &Url, known: KnownMeta, error: FetchError) -> FetchOutcome {
-        tracing::warn!(url = %redacted(url), reason = %error, "remote image not fetched");
+        let kept = known.what_stays();
+        tracing::warn!(url = %redacted(url), reason = %error, "remote image not fetched: {kept}");
         let text = error.to_string();
         self.write_meta(url, known, |meta| meta.last_error = Some(text))
             .await;
@@ -511,6 +513,16 @@ impl KnownMeta {
             KnownMeta::Missing | KnownMeta::Unreadable => None,
         }
     }
+
+    /// For the log of a fetch that stores nothing. A first fetch has no
+    /// copy to keep, and saying it does hides that nothing will show.
+    fn what_stays(&self) -> &'static str {
+        if self.as_meta().is_some_and(|meta| meta.blob.is_some()) {
+            "the cached copy stays"
+        } else {
+            "nothing cached"
+        }
+    }
 }
 
 /// At most [`MAX_REDIRECTS`], none to a scheme other than `http` or
@@ -545,7 +557,7 @@ fn scheme_refusal(previous: &[Url], next: &Url) -> Option<&'static str> {
 /// On Linux a connection to the unspecified address reaches local listeners.
 /// Checked on the URL itself and on each redirect. A name is not checked:
 /// the connected address is not visible before the GET.
-fn reserved_literal(next: &Url) -> Option<&'static str> {
+pub fn reserved_literal(next: &Url) -> Option<&'static str> {
     let reserved = match next.host() {
         Some(url::Host::Ipv4(ip)) => is_reserved_v4(ip),
         Some(url::Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
@@ -682,21 +694,14 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// `url` as it may be logged: scheme, host, port and path. User info and
 /// query can hold credentials, and log lines go to the journal.
 pub fn redacted(url: &Url) -> String {
-    format!(
-        "{}://{}",
-        url.scheme(),
-        &url[Position::BeforeHost..Position::AfterPath]
-    )
+    redacted_url(url)
 }
 
 /// How the log names `item`: a remote image by its [`redacted`] URL, a
-/// local one by its path.
+/// local one by its path. Status uses the same form, so `unban` and `set`
+/// take it back (see [`ItemId::resolve`]).
 pub fn loggable(item: &ItemId) -> Cow<'_, str> {
-    match Url::parse(item.as_str()) {
-        Ok(url) if matches!(url.scheme(), "http" | "https") => Cow::Owned(redacted(&url)),
-        // A local item's id is an absolute path, which is no URL.
-        _ => Cow::Borrowed(item.as_str()),
-    }
+    item.redacted()
 }
 
 #[cfg(test)]

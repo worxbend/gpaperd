@@ -235,6 +235,47 @@ fn set_of_a_cached_remote_image_publishes_its_blob() {
 }
 
 #[test]
+fn set_takes_a_url_in_the_form_status_prints_it() {
+    let secret = "https://user:pw@example.com/dawn.jpg?token=SECRET";
+    let remote = blob(secret, 1);
+    let mut world = World::new(init(
+        remote_config(&[secret], &[]),
+        &["/l/a.jpg"],
+        &["/d/a.jpg"],
+    ));
+    world.start(at(0), Style::Light);
+    world.run(at(0), cache_loaded(std::slice::from_ref(&remote)));
+
+    let trace = world.ask(at(10), 1, set(StyleTarget::Light, DAWN));
+
+    assert_eq!(published(&trace), [(Style::Light, secret)]);
+    assert_eq!(the_reply(&trace), &Reply::Done);
+}
+
+#[test]
+fn set_of_a_printed_url_that_two_sources_share_is_rejected() {
+    let with_user = "https://user:pw@example.com/dawn.jpg";
+    let with_query = "https://example.com/dawn.jpg?size=4k";
+    let remotes = [blob(with_user, 1), blob(with_query, 2)];
+    let mut world = World::new(init(
+        remote_config(&[with_user, with_query], &[]),
+        &["/l/a.jpg"],
+        &["/d/a.jpg"],
+    ));
+    world.start(at(0), Style::Light);
+    world.run(at(0), cache_loaded(&remotes));
+
+    let trace = world.ask(at(10), 1, set(StyleTarget::Light, DAWN));
+
+    assert!(published(&trace).is_empty());
+    let reply = Reply::Rejected(
+        "the name matches more than one image: give the full URL as written in the config"
+            .to_owned(),
+    );
+    assert_eq!(the_reply(&trace), &reply);
+}
+
+#[test]
 fn set_of_a_listed_url_without_a_blob_fails() {
     let mut world = World::new(init(
         remote_config(&[DAWN], &[]),

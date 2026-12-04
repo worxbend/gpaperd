@@ -139,7 +139,9 @@ pub enum Command {
     Favorite(StyleTarget),
     /// Stop the style's timer: a user pause, next to any other pause.
     Pause(StyleTarget),
-    /// End the user pause. An overdue style rotates at once.
+    /// End the user pause. An overdue style rotates at once. `Visible` also
+    /// resumes the hidden style when `Restore` or an external change stopped
+    /// it, but not when the user paused it on its own.
     Resume(StyleTarget),
     /// Read the config file again. The core asks for it with
     /// [`Effect::ReadConfig`](crate::event::Effect::ReadConfig) and replies

@@ -6,6 +6,7 @@
 //! them into [`Item`]s, so identity and de-duplication rules live in one
 //! place.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::mem;
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url::{Position, Url};
 
 /// Stable identity of a catalog item: the canonical path of a local file, or
 /// the URL of a remote image.
@@ -43,7 +44,7 @@ impl ItemId {
     /// The id of a remote image: its URL as written in the config.
     ///
     /// The id holds the whole URL, credentials and query included. Never log
-    /// a remote id as it is: log the daemon's `fetch::redacted` form.
+    /// a remote id as it is: log its [`ItemId::redacted`] form.
     pub fn from_url(url: &Url) -> ItemId {
         ItemId(url.as_str().to_owned())
     }
@@ -51,6 +52,56 @@ impl ItemId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// How logs and status name the item: a remote image by its
+    /// [`redacted_url`], a local one by its path.
+    pub fn redacted(&self) -> Cow<'_, str> {
+        match Url::parse(&self.0) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => Cow::Owned(redacted_url(&url)),
+            // A local item's id is an absolute path, which is no URL.
+            _ => Cow::Borrowed(&self.0),
+        }
+    }
+
+    /// The id among `known` that `self` names: itself, or else the one id
+    /// whose [`ItemId::redacted`] form it is, as status prints it. An id
+    /// that names none is returned as it is, for the caller's own "not
+    /// found".
+    pub fn resolve<'a>(
+        &self,
+        known: impl IntoIterator<Item = &'a ItemId>,
+    ) -> Result<ItemId, AmbiguousId> {
+        let mut by_redacted = BTreeSet::new();
+        for id in known {
+            if id == self {
+                return Ok(self.clone());
+            }
+            if id.redacted() == self.as_str() {
+                by_redacted.insert(id);
+            }
+        }
+        let mut found = by_redacted.into_iter();
+        match (found.next(), found.next()) {
+            (Some(id), None) => Ok(id.clone()),
+            (None, _) => Ok(self.clone()),
+            (Some(_), Some(_)) => Err(AmbiguousId),
+        }
+    }
+}
+
+/// More than one known id has the redacted form that was given: only the
+/// full URL tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbiguousId;
+
+/// `url` as it may be logged or shown: scheme, host, port and path. User
+/// info and query can hold credentials, and log lines go to the journal.
+pub fn redacted_url(url: &Url) -> String {
+    format!(
+        "{}://{}",
+        url.scheme(),
+        &url[Position::BeforeHost..Position::AfterPath]
+    )
 }
 
 impl fmt::Display for ItemId {

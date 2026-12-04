@@ -501,7 +501,7 @@ fn a_second_daemon_cannot_take_the_name() {
         let (_world, daemon) = running_daemon(&bus).await;
 
         let builder = zbus::connection::Builder::address(bus.address());
-        let second = dbus::serve(builder).await;
+        let second = dbus::serve(builder, Duration::ZERO).await;
 
         assert!(matches!(second, Err(OwnError::AlreadyOwned)), "{second:?}");
         daemon.terminate().await;

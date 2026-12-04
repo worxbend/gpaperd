@@ -130,7 +130,12 @@ pub const GC_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 ///   locked on the slot URI is fine, because a rotation only replaces the
 ///   slot file. A style that the last run left paused stays paused, unless
 ///   its key holds the daemon's value again: the slot URI, or in uri mode
-///   the image URI that the last run wrote (saved). A missing key ends a
+///   the image URI that the last run wrote (saved). A key that no longer
+///   holds what the last run saved, and not this run's value either, was
+///   changed while gpaperd was stopped: that is an external change, and
+///   `on_external_change` applies as during a run. A key that still holds
+///   what it held before the last saved write is that write, cut off by a
+///   kill: it is written again. A missing key ends a
 ///   saved external-change pause. When what the keys tell changes the saved
 ///   state, [`Effect::Persist`] saves it at once, so that a run killed
 ///   before its next save does not leave the old pause for the next one.
@@ -191,7 +196,12 @@ pub const GC_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 ///   A slot that was written while its style was hidden is dirty: the shell
 ///   may hold a stale texture for it. When its style comes on screen, its
 ///   refresh is planned for [`HIDDEN_REFRESH_DELAY`] later. When the style
-///   leaves the screen first, the plan is dropped and the mark stays.
+///   leaves the screen first, the plan is dropped and the mark stays. The
+///   slot on screen is dirty too when it is written while its key still
+///   names the image of uri mode, after a reload to slots mode. Its refresh
+///   is planned once GNOME reports the key on the slot, for
+///   [`HIDDEN_REFRESH_DELAY`] later: a refresh before the key write lands
+///   is lost on a shell that does not watch the slot yet.
 /// - [`Event::Republished`]: the refresh is over. On success the slot's new
 ///   inode is recorded and saved. A failure is not tried again.
 /// - [`Event::Gnome`] with `LocksChanged`, and `KeysChanged` for a locked
@@ -336,7 +346,11 @@ pub const GC_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 ///     write, and the clock runs on. `Resume` ends it, and an external-change
 ///     pause with it, whose key is then written back: an overdue style
 ///     rotates at once, any other keeps its deadline. Only `Resume` ends the
-///     user pause.
+///     user pause. `Resume` of the visible style also resumes the hidden one
+///     when `Restore` or an external change stopped it, since both stop the
+///     two styles at once; a hidden style the user paused on its own stays.
+///     A user-paused key with no saved URI that does not hold the daemon's
+///     value counts as handed back by `Restore` after a restart too.
 ///   - `Reload` emits [`Effect::ReadConfig`]. [`Event::ConfigRead`] for it
 ///     is applied as [`Event::ConfigChanged`] and answered with `Reloaded`
 ///     right after the apply. One that no `Reload` waits for is ignored.
@@ -345,7 +359,8 @@ pub const GC_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 ///   - `Restore` emits [`Effect::RestoreKeys`] with the saved original
 ///     keys and user-pauses both styles. [`Event::KeysRestored`] for it is
 ///     answered with `Done`, or `Failed` with the write's error. The keys
-///     are the user's until `Resume`, which writes the slot URIs again.
+///     are the user's until `Resume`, which writes the slot URIs again. A
+///     `Next`, `Ban` or `Favorite` until then fails and names the restore.
 ///   - `Status` replies with [`Model`]'s status report at once.
 /// - [`Event::ScreenLock`]: records whether the screen is locked. With
 ///   `pause_when_locked` on, a locked screen pauses both styles
@@ -863,11 +878,14 @@ impl Turn<'_> {
     }
 
     fn record_publish(&mut self, style: Style, item: ItemId, write: SlotWrite) {
+        let is_visible = style == self.model.visible;
+        let is_unwatched_on_screen = is_visible && self.model.key_points_away_from_slot(style);
         let state = &mut self.model.styles[style];
         state.slot = Some(write.slot);
-        // The shell watches only the slot it shows. Of any other it may keep
-        // a texture from before this write.
-        if style != self.model.visible {
+        // The shell watches only the slot it shows and its key names. Of any
+        // other it may keep a texture from before this write: a hidden slot,
+        // or the visible one while its key still names the image of uri mode.
+        if !is_visible || is_unwatched_on_screen {
             state.dirty_while_hidden = true;
         }
         self.effects.push(Effect::Changed {

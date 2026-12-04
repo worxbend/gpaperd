@@ -80,3 +80,8 @@ jobs:
         run: |
           mapfile -t scripts < <(git ls-files '*.sh')
           if (( ${#scripts[@]} > 0 )); then shellcheck "${scripts[@]}"; fi
+      # Stub systemctl and gsettings, temp HOME and XDG dirs: no real
+      # user manager or dconf is touched. -k: a child that ignores TERM
+      # cannot outlive the cap.
+      - name: Installer
+        run: timeout -k 10 300 sh scripts/test-install.sh

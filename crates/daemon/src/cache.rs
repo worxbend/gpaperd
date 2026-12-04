@@ -180,13 +180,17 @@ impl Cache {
     /// A `meta.toml` that cannot be read or parsed.
     pub async fn meta(&self, url: &Url) -> io::Result<Option<Meta>> {
         let path = self.entry_dir(url).join(META_FILE);
-        let text = match tokio::fs::read_to_string(&path).await {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let meta = decode(&text)?;
-        Ok((meta.url == *url).then_some(meta))
+        meta_of(url, tokio::fs::read_to_string(&path).await)
+    }
+
+    /// Blocking. [`Cache::meta`] for a caller with no runtime.
+    ///
+    /// # Errors
+    ///
+    /// A `meta.toml` that cannot be read or parsed.
+    pub fn meta_blocking(&self, url: &Url) -> io::Result<Option<Meta>> {
+        let path = self.entry_dir(url).join(META_FILE);
+        meta_of(url, fs::read_to_string(&path))
     }
 
     /// Writes `meta` as `url`'s `meta.toml`: temp file, `fsync`, rename.
@@ -421,6 +425,18 @@ fn encode(meta: &Meta) -> io::Result<String> {
         orphaned_at: meta.orphaned_at.map(format_time),
     };
     toml::to_string(&file).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// The `meta.toml` of `url` from the result of reading it. A missing file
+/// and one that names another URL are both `None`.
+fn meta_of(url: &Url, read: io::Result<String>) -> io::Result<Option<Meta>> {
+    let text = match read {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = decode(&text)?;
+    Ok((meta.url == *url).then_some(meta))
 }
 
 /// Parses a `meta.toml`. The file lives in the user's cache, so everything

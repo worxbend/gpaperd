@@ -10,7 +10,7 @@ use gpaperd_core::control::{
     BadItem, Command, HISTORY_LEN, Reply, ReplyId, STATUS_VERSION, StyleTarget,
 };
 use gpaperd_core::event::{Effect, Event, Pause};
-use gpaperd_core::model::Model;
+use gpaperd_core::model::{Model, ModelInit};
 use gpaperd_core::step::step;
 use gpaperd_core::style::{PerStyle, Style};
 
@@ -761,6 +761,129 @@ fn restored_keys_stay_until_resume() {
         keys_written(&at_resume)[0].0,
         PerStyle::from_fn(|style| Some(slots[style].as_str()))
     );
+}
+
+#[test]
+fn bare_resume_after_restore_writes_both_slots() {
+    let mut world = running_world();
+    world.ask(at(10), 1, Command::Restore);
+
+    let trace = world.ask(at(20), 2, Command::Resume(StyleTarget::Visible));
+
+    let slots = slot_uris();
+    assert_eq!(
+        keys_written(&trace)[0].0,
+        PerStyle::from_fn(|style| Some(slots[style].as_str()))
+    );
+    assert!(!is_user_paused(&world, Style::Light) && !is_user_paused(&world, Style::Dark));
+}
+
+#[test]
+fn bare_resume_after_restore_and_restart_writes_both_slots() {
+    let mut first = running_world();
+    first.ask(at(10), 1, Command::Restore);
+    let mut second = first.restart(two_folders());
+    second.start(at(20), Style::Light);
+
+    let trace = second.ask(at(30), 2, Command::Resume(StyleTarget::Visible));
+
+    let slots = slot_uris();
+    assert_eq!(
+        keys_written(&trace)[0].0,
+        PerStyle::from_fn(|style| Some(slots[style].as_str()))
+    );
+    assert!(!is_user_paused(&second, Style::Light) && !is_user_paused(&second, Style::Dark));
+}
+
+#[test]
+fn bare_resume_after_a_restart_leaves_a_hidden_style_the_user_paused() {
+    let mut first = running_world();
+    first.ask(at(5), 1, Command::Pause(StyleTarget::Dark));
+    let mut second = first.restart(two_folders());
+    second.start(at(20), Style::Light);
+
+    second.ask(at(30), 2, Command::Resume(StyleTarget::Visible));
+
+    assert!(is_user_paused(&second, Style::Dark));
+}
+
+#[test]
+fn bare_resume_after_pause_style_then_restore_resumes_both() {
+    let mut world = running_world();
+    world.ask(at(5), 1, Command::Pause(StyleTarget::Dark));
+    world.ask(at(10), 2, Command::Restore);
+
+    world.ask(at(20), 3, Command::Resume(StyleTarget::Visible));
+
+    assert!(!is_user_paused(&world, Style::Light) && !is_user_paused(&world, Style::Dark));
+}
+
+#[test]
+fn bare_resume_leaves_a_hidden_style_the_user_paused() {
+    let mut world = running_world();
+    world.ask(at(5), 1, Command::Pause(StyleTarget::Dark));
+
+    world.ask(at(10), 2, Command::Resume(StyleTarget::Visible));
+
+    assert!(is_user_paused(&world, Style::Dark));
+}
+
+#[test]
+fn next_after_restore_names_restore_even_when_the_key_holds_the_slot() {
+    let mut world = running_world();
+    world.ask(at(5), 1, Command::Restore);
+    world.set_key(at(6), Style::Light, &slot_uris().light);
+
+    let trace = world.ask(at(10), 2, NEXT);
+
+    let reply = Reply::Failed(
+        "the light background key was handed back by gpaperctl restore; run gpaperctl resume"
+            .to_owned(),
+    );
+    assert_eq!(the_reply(&trace), &reply);
+}
+
+#[test]
+fn bare_resume_after_restore_tile_pick_and_restart_resumes_both() {
+    // The gpaperd tile in Settings writes the slot URIs to both keys.
+    let mut first = running_world();
+    first.ask(at(10), 1, Command::Restore);
+    let slots = slot_uris();
+    first.set_key(at(11), Style::Light, &slots.light);
+    first.set_key(at(12), Style::Dark, &slots.dark);
+    let mut second = first.restart(two_folders());
+    second.start(at(20), Style::Light);
+
+    let next = second.ask(at(25), 2, Command::Next(StyleTarget::Dark));
+    second.ask(at(30), 3, Command::Resume(StyleTarget::Visible));
+
+    let reply = Reply::Failed(
+        "the dark background key was handed back by gpaperctl restore; run gpaperctl resume"
+            .to_owned(),
+    );
+    assert_eq!(the_reply(&next), &reply);
+    assert!(!is_user_paused(&second, Style::Light) && !is_user_paused(&second, Style::Dark));
+}
+
+#[test]
+fn a_pause_before_the_first_key_write_is_no_restore_after_a_restart() {
+    let mut first = World::new(ModelInit {
+        config: None,
+        ..two_folders()
+    });
+    first.start(at(0), Style::Light);
+    first.ask(at(5), 1, Command::Pause(StyleTarget::Dark));
+    let mut second = first.restart(two_folders());
+    second.start(at(20), Style::Light);
+
+    let next = second.ask(at(25), 2, Command::Next(StyleTarget::Dark));
+    second.ask(at(30), 3, Command::Resume(StyleTarget::Visible));
+
+    let reply = Reply::Failed(
+        "the dark background key holds your own wallpaper; run gpaperctl resume".to_owned(),
+    );
+    assert_eq!(the_reply(&next), &reply);
+    assert!(is_user_paused(&second, Style::Dark));
 }
 
 #[test]

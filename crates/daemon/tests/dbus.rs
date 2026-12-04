@@ -14,7 +14,7 @@ use gpaperd_core::style::{PerStyle, Style};
 use gpaperd_ctl::Gpaperd1Proxy;
 use gpaperd_daemon::dbus::{
     BusNews, Control, ControlPort, ControlRequest, OwnError, REPLY_TIMEOUT, RequestInbox,
-    control_ref, emit_changed, own_name_on, serve_news, update_properties,
+    control_ref, emit_changed, own_name_on, own_name_within, serve_news, update_properties,
 };
 use tokio::sync::mpsc;
 use zbus::{Connection, DBusError, connection};
@@ -304,6 +304,12 @@ async fn a_handler_that_never_replies_times_out_with_failed() {
 
     assert_eq!(error_name(&error), "org.freedesktop.DBus.Error.Failed");
     assert!(error.to_string().contains("did not reply"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("may still have been carried out"),
+        "{error}"
+    );
     assert_eq!(
         *seen.lock().unwrap(),
         vec![Command::Next(StyleTarget::Visible)]
@@ -381,6 +387,35 @@ async fn a_second_owner_gets_already_owned() {
     let (requests, _incoming) = mpsc::unbounded_channel();
 
     let second = own_name_on(bus.builder(), Control::new(requests)).await;
+
+    assert!(matches!(second, Err(OwnError::AlreadyOwned)), "{second:?}");
+}
+
+#[tokio::test]
+async fn a_waiting_owner_gets_the_name_once_the_first_lets_it_go() {
+    let bus = PrivateBus::start();
+    let (first, _) = serve(&bus, Duration::from_secs(30), healthy).await;
+    let (requests, _incoming) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(first);
+    });
+
+    let wait = Duration::from_secs(5);
+
+    let second = within(own_name_within(bus.builder(), Control::new(requests), wait)).await;
+
+    assert!(second.is_ok(), "{second:?}");
+}
+
+#[tokio::test]
+async fn a_waiting_owner_gives_up_after_the_wait() {
+    let bus = PrivateBus::start();
+    let (_first, _) = serve(&bus, Duration::from_secs(30), healthy).await;
+    let (requests, _incoming) = mpsc::unbounded_channel();
+    let wait = Duration::from_millis(600);
+
+    let second = within(own_name_within(bus.builder(), Control::new(requests), wait)).await;
 
     assert!(matches!(second, Err(OwnError::AlreadyOwned)), "{second:?}");
 }

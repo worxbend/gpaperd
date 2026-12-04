@@ -5,7 +5,7 @@ use gpaperd_core::catalog::{FileId, FsChange};
 use gpaperd_core::config::{ApplyMode, Config, PictureOptions};
 use gpaperd_core::control::{Command, Reply, StyleTarget};
 use gpaperd_core::event::{Effect, Event, Method, Pause, SlotWrite};
-use gpaperd_core::step::step;
+use gpaperd_core::step::{HIDDEN_REFRESH_DELAY, step};
 use gpaperd_core::style::{PerStyle, Style};
 
 use crate::support::{
@@ -181,6 +181,67 @@ fn a_pause_from_the_last_run_ends_when_the_key_holds_the_last_uri_again() {
     );
     assert_eq!(reported(&at_return).paused, PerStyle::default());
     assert!(!second.model.persisted().styles.light.paused);
+}
+
+#[test]
+fn a_key_changed_while_stopped_pauses_in_uri_mode() {
+    let first = running_in_uri_mode();
+    let mut second = first.restart(two_folders_with(uri_mode()));
+    second.keys.picture_uri = PICKED.to_owned();
+
+    let at_start = second.start(at(200), Style::Light);
+
+    assert_eq!(
+        reported(&at_start).paused.light,
+        Some(Pause::ExternalChange)
+    );
+    assert_eq!(second.keys.picture_uri, PICKED);
+}
+
+#[test]
+fn a_key_write_that_a_kill_cut_off_is_written_again_at_start() {
+    // The state file names the new image, but the key still holds the one
+    // before it: the process died between the save and the key write.
+    let mut first = running_in_uri_mode();
+    first.run(at(900), DEADLINE);
+    let mut second = first.restart(two_folders_with(uri_mode()));
+    second.keys.picture_uri = "file:///l/a.jpg".to_owned();
+
+    let at_start = second.start(at(1000), Style::Light);
+
+    assert_eq!(reported(&at_start).paused, PerStyle::default());
+    assert_eq!(second.keys.picture_uri, "file:///l/b.jpg");
+}
+
+#[test]
+fn a_pause_in_uri_mode_is_not_named_a_restore_after_a_restart_in_slots_mode() {
+    let mut first = running_in_uri_mode();
+    first.run(at(10), control(1, Command::Pause(StyleTarget::Light)));
+    let mut second = first.restart(two_folders_with(alphabetical()));
+    second.start(at(200), Style::Light);
+
+    let trace = second.run(at(300), control(2, Command::Next(StyleTarget::Light)));
+
+    assert_eq!(
+        the_reply(&trace),
+        &Reply::Failed(
+            "the light background key holds your own wallpaper; run gpaperctl resume".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_restart_from_uri_to_slots_mode_takes_the_key_without_a_pause() {
+    // The keys still name the images that the last run showed by URI.
+    let first = running_in_uri_mode();
+    let mut second = first.restart(two_folders_with(alphabetical()));
+
+    let at_start = second.start(at(200), Style::Light);
+
+    assert_eq!(reported(&at_start).paused, PerStyle::default());
+    let slots = slot_uris();
+    assert_eq!(second.keys.picture_uri, slots.light);
+    assert_eq!(second.keys.picture_uri_dark, Some(slots.dark));
 }
 
 #[test]
@@ -373,6 +434,79 @@ fn a_reload_to_slots_mode_fills_the_slots_and_points_the_keys_at_them() {
         one_write(Some(&slots.light), Some(&slots.dark))
     );
     assert!(republished(&trace).is_empty());
+}
+
+#[test]
+fn a_reload_back_to_slots_mode_refreshes_the_slot_on_screen_once_the_key_names_it() {
+    // The light slot is written while light's key still names the image,
+    // so the shell may still hold the slot's texture from before uri mode.
+    let mut world = running_world();
+    world.run(at(100), Event::ConfigChanged(Ok(uri_mode())));
+
+    let back = world.run(at(200), Event::ConfigChanged(Ok(alphabetical())));
+    let at_refresh = world.run(at(200) + HIDDEN_REFRESH_DELAY, DEADLINE);
+    world.run(at(300), switch_to(Style::Dark));
+    let after_switch = world.run(at(300) + HIDDEN_REFRESH_DELAY, DEADLINE);
+
+    let slots = slot_uris();
+    assert_eq!(
+        keys_written(&back),
+        one_write(Some(&slots.light), Some(&slots.dark))
+    );
+    assert!(republished(&back).is_empty());
+    assert_eq!(republished(&at_refresh), [Style::Light]);
+    // The hidden slot waits for its style to be shown, as after a rotation.
+    assert_eq!(republished(&after_switch), [Style::Dark]);
+}
+
+#[test]
+fn a_reload_back_to_slots_mode_waits_for_a_late_key_write_before_the_refresh() {
+    // GNOME took longer than the refresh delay to report the key write.
+    let mut world = running_world();
+    world.run(at(100), Event::ConfigChanged(Ok(uri_mode())));
+    world.refuses_key_writes = true;
+
+    let back = world.run(at(200), Event::ConfigChanged(Ok(alphabetical())));
+    let before_the_write = world.run(at(200) + HIDDEN_REFRESH_DELAY, DEADLINE);
+    world.refuses_key_writes = false;
+    let slots = slot_uris();
+    world.keys.picture_uri = slots.light.clone();
+    world.keys.picture_uri_dark = Some(slots.dark.clone());
+    let landed = world.run(at(201), keys_changed(world.keys.clone()));
+    let too_soon = world.run(at(201), DEADLINE);
+    let at_refresh = world.run(at(201) + HIDDEN_REFRESH_DELAY, DEADLINE);
+
+    assert!(republished(&back).is_empty());
+    assert!(republished(&before_the_write).is_empty());
+    assert!(republished(&landed).is_empty());
+    assert!(republished(&too_soon).is_empty());
+    assert_eq!(republished(&at_refresh), [Style::Light]);
+}
+
+#[test]
+fn switches_before_a_late_key_write_keep_both_slots_dirty_until_the_key_lands() {
+    let mut world = running_world();
+    world.run(at(100), Event::ConfigChanged(Ok(uri_mode())));
+    world.refuses_key_writes = true;
+    world.run(at(200), Event::ConfigChanged(Ok(alphabetical())));
+
+    world.run(at(210), switch_to(Style::Dark));
+    let dark_on_screen = world.run(at(210) + HIDDEN_REFRESH_DELAY, DEADLINE);
+    world.run(at(220), switch_to(Style::Light));
+    let light_on_screen = world.run(at(220) + HIDDEN_REFRESH_DELAY, DEADLINE);
+    world.refuses_key_writes = false;
+    let slots = slot_uris();
+    world.keys.picture_uri = slots.light.clone();
+    world.keys.picture_uri_dark = Some(slots.dark.clone());
+    world.run(at(230), keys_changed(world.keys.clone()));
+    let landed = world.run(at(230) + HIDDEN_REFRESH_DELAY, DEADLINE);
+    world.run(at(240), switch_to(Style::Dark));
+    let dark_again = world.run(at(240) + HIDDEN_REFRESH_DELAY, DEADLINE);
+
+    assert!(republished(&dark_on_screen).is_empty());
+    assert!(republished(&light_on_screen).is_empty());
+    assert_eq!(republished(&landed), [Style::Light]);
+    assert_eq!(republished(&dark_again), [Style::Dark]);
 }
 
 #[test]

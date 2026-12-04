@@ -112,6 +112,10 @@ fn read_held(file: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// The tile file's text, in the format of gnome-backgrounds' `adwaita.xml`.
+///
+/// No shading and no colors: Settings ticks a tile only when every field it
+/// names matches the keys, and a tile with colors would stay unticked while
+/// the keys hold the slots with the user's own colors.
 fn render(slots: &PerStyle<PathBuf>, options: PictureOptions) -> io::Result<String> {
     let light = escaped_path(&slots.light)?;
     let dark = escaped_path(&slots.dark)?;
@@ -125,9 +129,6 @@ fn render(slots: &PerStyle<PathBuf>, options: PictureOptions) -> io::Result<Stri
          \x20   <filename>{light}</filename>\n\
          \x20   <filename-dark>{dark}</filename-dark>\n\
          \x20   <options>{options}</options>\n\
-         \x20   <shade_type>solid</shade_type>\n\
-         \x20   <pcolor>#000000</pcolor>\n\
-         \x20   <scolor>#000000</scolor>\n\
          \x20 </wallpaper>\n\
          </wallpapers>\n"
     ))
@@ -248,9 +249,6 @@ mod tests {
              \x20   <filename>/home/u/.local/share/gpaperd/slots/light</filename>\n\
              \x20   <filename-dark>/home/u/.local/share/gpaperd/slots/dark</filename-dark>\n\
              \x20   <options>spanned</options>\n\
-             \x20   <shade_type>solid</shade_type>\n\
-             \x20   <pcolor>#000000</pcolor>\n\
-             \x20   <scolor>#000000</scolor>\n\
              \x20 </wallpaper>\n\
              </wallpapers>\n"
         );

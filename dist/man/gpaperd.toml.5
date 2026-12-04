@@ -1,4 +1,4 @@
-.TH GPAPERD.TOML 5 2026-11-27 "gpaperd 0.1.1" "File Formats"
+.TH GPAPERD.TOML 5 2026-12-04 "gpaperd 0.2.0" "File Formats"
 .SH NAME
 gpaperd.toml \- gpaperd configuration file
 .SH SYNOPSIS
@@ -29,6 +29,10 @@ Check a file without a running daemon with
 .BR "gpaperd check\-config" .
 A commented example ships as
 .IR dist/config.example.toml .
+.PP
+.BR favorites_dir ,
+.BR on_change ,
+an interval over 1 hour and the Settings tile need gpaperd 0.2.0 or newer.
 .SH [general]
 .TP
 .BR interval " = \(dq15m\(dq"
@@ -103,7 +107,8 @@ only the time it is on screen.
 .BR empty_style " = \(dquse\-other\-style\(dq"
 What a style without any usable image shows.
 .B use\-other\-style
-gives it the other style's current image;
+makes it rotate through the other style's images, with its own order and
+interval;
 .B keep\-current
 leaves its slot as it is.
 .TP
@@ -125,11 +130,12 @@ always copies, so editing an original in place never changes the desktop.
 .BR apply_mode " = \(dqslots\(dq"
 .B slots
 points the background keys at two slot files once and rotates by replacing
-the files, and offers them as the \(lqgpaperd rotation\(rq tile in the
-wallpaper picker of GNOME Settings, shown with
+the files, and offers them as one tile in the wallpaper picker of GNOME
+Settings, shown with
 .B picture_options
 or else
 .BR zoom .
+Settings shows the tile without a caption, usually last.
 .B uri
 writes each image's own
 .B file://
@@ -168,10 +174,25 @@ Unset, the command fails.
 A command to run when the image changes: a non-empty array of strings,
 the program and its arguments.
 It runs with no shell, and the daemon does not wait for it.
-A bare program name is looked up in
-.BR PATH ;
-a path must be absolute or start with
+Under systemd, stopping or restarting gpaperd also ends a run that is still
+running, and the journal logs it as
+.I on_change failed
+with signal 15.
+A bare program name is looked up in the
+.B PATH
+of the systemd user manager
+\%(\fBsystemctl \-\-user show\-environment\fP),
+not the shell's; it usually lacks
+.I \(ti/.local/bin
+and
+.IR \(ti/bin ,
+so give a program from there as a
+.B \(ti/
+path.
+A path must be absolute or start with
 .BR \(ti/ .
+.B gpaperd check\-config
+warns when a program given as a path is missing or not executable.
 Only the program gets
 .B \(ti
 expanded; the arguments are passed as written.
@@ -205,7 +226,9 @@ or
 the style that changed, or the style now on screen.
 .TP
 .B GPAPERD_ID
-The image's id.
+The image's id, as
+.B gpaperctl status
+prints it (URL credentials and query removed).
 .TP
 .B GPAPERD_PATH
 The image's own file: a local file, or the cached download of a URL.
@@ -218,7 +241,8 @@ when that style is on screen, else
 .BR 0 .
 .RE
 .IP
-A run starts even while an earlier run for the same event still runs;
+A run starts even while an earlier run for the same event and style still
+runs;
 that is logged at most once a minute.
 A command that does not start, or exits with a non-zero status, is logged
 with its program and status.

@@ -4,7 +4,7 @@
 use std::mem;
 
 use super::{Turn, keys};
-use crate::catalog::{CatalogDelta, ItemId};
+use crate::catalog::{AmbiguousId, CatalogDelta, ItemId};
 use crate::config::{ApplyMode, Config, ConfigError};
 use crate::control::{
     Command, Direction, PartialMove, Reply, ReplyId, Request, RequestStage, StyleTarget,
@@ -17,6 +17,9 @@ const STARTING: &str = "gpaperd is still starting";
 const STOPPING: &str = "gpaperd is stopping";
 const SUPERSEDED: &str = "a newer reload replaced this one";
 const CACHE_NOT_LOADED: &str = "the remote cache is not loaded yet";
+// Echoes no URL: the ids that match hold credentials.
+const AMBIGUOUS_ID: &str =
+    "the name matches more than one image: give the full URL as written in the config";
 
 impl Turn<'_> {
     /// [`Event::Control`] before `Started`: nothing runs yet, but the caller
@@ -37,7 +40,7 @@ impl Turn<'_> {
         match command {
             Command::Next(target) => self.queue_request(id, Direction::Forward, target),
             Command::Previous(target) => self.queue_request(id, Direction::Back, target),
-            Command::Set(target, item) => self.queue_request(id, Direction::To(item), target),
+            Command::Set(target, item) => self.set(id, target, &item),
             Command::Ban(target) => self.ban(id, target),
             Command::Unban(item) => self.unban(id, item),
             Command::Favorite(target) => self.save_favorites(id, target),
@@ -288,7 +291,12 @@ impl Turn<'_> {
     }
 
     /// Why the key of `style` does not name the image the rotation last
-    /// showed: an outside change, or a key handed back to the user.
+    /// showed: an outside change, or a user-paused key that is not the
+    /// daemon's. The text names the restore only when one handed the key
+    /// back, not the value: a tile pick after it may have put the slot URI
+    /// back, and this run no longer follows the key. A pause before the
+    /// key's first write leaves it the user's too, so that gets the plain
+    /// text.
     fn why_key_shows_other_wallpaper(&self, style: Style) -> Option<String> {
         let state = &self.model.styles[style];
         if state.key.pause == Some(Pause::ExternalChange) {
@@ -297,7 +305,13 @@ impl Turn<'_> {
             ));
         }
         state.is_handed_back().then(|| {
-            format!("the {style} background key holds your own wallpaper; run gpaperctl resume")
+            if state.key.handed_back {
+                format!(
+                    "the {style} background key was handed back by gpaperctl restore; run gpaperctl resume"
+                )
+            } else {
+                format!("the {style} background key holds your own wallpaper; run gpaperctl resume")
+            }
         })
     }
 
@@ -318,6 +332,15 @@ impl Turn<'_> {
         }
         if !self.model.has_wallpaper(style) {
             self.refill(style);
+        }
+    }
+
+    /// Queues a move to `typed`, which may name a URL as status prints it.
+    fn set(&mut self, id: ReplyId, target: StyleTarget, typed: &ItemId) {
+        let styles = target.styles(self.model.visible);
+        match self.model.resolve_listed(&styles, typed) {
+            Ok(item) => self.queue_request(id, Direction::To(item), target),
+            Err(AmbiguousId) => self.reply(id, Reply::Rejected(AMBIGUOUS_ID.to_owned())),
         }
     }
 
@@ -374,7 +397,10 @@ impl Turn<'_> {
 
     /// Lifts the ban of `item`, which then counts as a new file in every
     /// catalog that holds it.
-    fn unban(&mut self, id: ReplyId, item: ItemId) {
+    fn unban(&mut self, id: ReplyId, typed: ItemId) {
+        let Ok(item) = self.model.resolve_banned(&typed) else {
+            return self.reply(id, Reply::Rejected(AMBIGUOUS_ID.to_owned()));
+        };
         if !self.model.unban(&item) {
             return self.reply(id, Reply::Rejected("the image is not banned".to_owned()));
         }
@@ -475,13 +501,30 @@ impl Turn<'_> {
     /// is written back when the step settles. An overdue style rotates then,
     /// any other keeps its deadline.
     fn resume_by_user(&mut self, id: ReplyId, target: StyleTarget) {
-        for style in target.styles(self.model.visible) {
+        for style in self.styles_to_resume(target) {
             let state = &mut self.model.styles[style];
             state.user_paused = false;
+            state.key.handed_back = false;
             state.key.resume();
         }
         self.persist();
         self.reply(id, Reply::Done);
+    }
+
+    /// The styles that `target` meant, and with `Visible` the hidden style
+    /// too when a restore or an external change stopped it. Both stop the
+    /// two styles at once, so a bare `gpaperctl resume` must undo both. A
+    /// hidden style that the user paused on its own stays paused.
+    fn styles_to_resume(&self, target: StyleTarget) -> Vec<Style> {
+        let mut styles = target.styles(self.model.visible);
+        let hidden_style = self.model.visible.other();
+        let hidden = &self.model.styles[hidden_style];
+        let is_changed = hidden.key.is_foreign() || hidden.key.is_paused_by_change();
+        let stopped_for_both = hidden.key.handed_back || (is_changed && !hidden.user_paused);
+        if target == StyleTarget::Visible && stopped_for_both {
+            styles.push(hidden_style);
+        }
+        styles
     }
 
     /// Writes the user's original keys back and pauses both styles, and

@@ -4,7 +4,8 @@
 //! Events carry structured fields: `style`, `item`, `method` (hardlink,
 //! reflink, copy), `reason` and `path`. In the journal they are the fields
 //! `STYLE=`, `ITEM=` and so on, so `journalctl --user -u gpaperd STYLE=dark`
-//! filters on them.
+//! filters on them. The message also ends with them as `key=value`, so
+//! plain `journalctl` shows the details too.
 
 use std::env;
 use std::fmt;
@@ -98,7 +99,9 @@ impl JournalLayer {
             put_field(buf, "CODE_LINE", line.to_string().as_bytes());
         }
         put_field(buf, "SYSLOG_IDENTIFIER", self.syslog_identifier.as_bytes());
-        event.record(&mut FieldVisitor { buf });
+        let mut fields = FieldVisitor::new(buf);
+        event.record(&mut fields);
+        fields.put_message();
     }
 }
 
@@ -163,18 +166,50 @@ fn sanitize_field_name(name: &str, buf: &mut Vec<u8>) {
     );
 }
 
+/// Writes each field as its own journal field and gathers the `MESSAGE` text.
+///
+/// Plain `journalctl` prints only `MESSAGE`, so the other fields are also
+/// appended to it as ` key=value`, the way the stderr format shows them.
 struct FieldVisitor<'a> {
     buf: &'a mut Vec<u8>,
+    message: String,
+    details: String,
+}
+
+impl<'a> FieldVisitor<'a> {
+    fn new(buf: &'a mut Vec<u8>) -> Self {
+        Self {
+            buf,
+            message: String::new(),
+            details: String::new(),
+        }
+    }
+
+    fn record_text(&mut self, field: &Field, text: &str) {
+        if field.name() == "message" {
+            self.message.push_str(text);
+            return;
+        }
+        put_field(self.buf, field.name(), text.as_bytes());
+        self.details.push(' ');
+        self.details.push_str(field.name());
+        self.details.push('=');
+        self.details.push_str(text);
+    }
+
+    fn put_message(self) {
+        let message = self.message + &self.details;
+        put_field(self.buf, "MESSAGE", message.trim_start().as_bytes());
+    }
 }
 
 impl Visit for FieldVisitor<'_> {
     fn record_str(&mut self, field: &Field, value: &str) {
-        put_field(self.buf, field.name(), value.as_bytes());
+        self.record_text(field, value);
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        let rendered = format!("{value:?}");
-        put_field(self.buf, field.name(), rendered.as_bytes());
+        self.record_text(field, &format!("{value:?}"));
     }
 }
 
@@ -280,6 +315,63 @@ mod tests {
         assert_eq!(priority(&Level::INFO), b'5');
         assert_eq!(priority(&Level::DEBUG), b'6');
         assert_eq!(priority(&Level::TRACE), b'7');
+    }
+
+    #[test]
+    fn a_journal_message_carries_the_event_fields() {
+        let (_dir, peer, path) = bound_socket();
+        let journal = JournalLayer::open(&path).expect("an open socket accepts one datagram");
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(journal), || {
+            tracing::error!(
+                reason = "line 2, column 12: bad",
+                item = "/x/broken.jpg",
+                "config file is invalid"
+            );
+        });
+        let datagram = next_nonempty_datagram(&peer);
+        let message =
+            String::from_utf8(journal_field(&datagram, "MESSAGE").expect("a MESSAGE field"))
+                .expect("a UTF-8 message");
+        for expected in [
+            "config file is invalid",
+            "reason=line 2, column 12: bad",
+            "item=/x/broken.jpg",
+        ] {
+            assert!(message.contains(expected), "{expected:?} in {message:?}");
+        }
+        assert_eq!(
+            journal_field(&datagram, "REASON").as_deref(),
+            Some(&b"line 2, column 12: bad"[..]),
+            "REASON must stay a field of its own for journalctl filters"
+        );
+    }
+
+    /// Skips the empty probe that `JournalLayer::open` sends.
+    fn next_nonempty_datagram(peer: &UnixDatagram) -> Vec<u8> {
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("a read timeout");
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let len = peer.recv(&mut buf).expect("a datagram");
+            if len > 0 {
+                buf.truncate(len);
+                return buf;
+            }
+        }
+    }
+
+    /// The value of the first native field called `name`.
+    fn journal_field(mut datagram: &[u8], name: &str) -> Option<Vec<u8>> {
+        while let Some(newline) = datagram.iter().position(|byte| *byte == b'\n') {
+            let (field, rest) = datagram.split_at(newline);
+            let (len, rest) = rest[1..].split_at(8);
+            let len = usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?;
+            if field == name.as_bytes() {
+                return Some(rest[..len].to_vec());
+            }
+            datagram = &rest[len + 1..];
+        }
+        None
     }
 
     /// The peer stays open so the path still names a socket.

@@ -5,16 +5,19 @@
 //! It only reads. It talks to neither GNOME nor the session bus, and it
 //! creates no slot, state file, cache entry or directory. A scan lists and
 //! `stat`s files; it opens none, so an image counted here may still fail the
-//! daemon's check before use.
+//! daemon's check before use. An `on_change` program given as a path is
+//! `stat`ed too, and one that cannot run is a warning, not a failure.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use gpaperd_core::catalog::LocalFile;
-use gpaperd_core::config::Source;
+use gpaperd_core::config::{HookCommand, Source};
 use gpaperd_core::style::{PerStyle, Style};
 use gpaperd_daemon::cache::Cache;
 use gpaperd_daemon::config_watch::{ConfigFile, LoadError};
@@ -80,6 +83,8 @@ impl CheckError {
 pub struct Report {
     file: PathBuf,
     styles: PerStyle<Vec<SourceReport>>,
+    /// Why the `on_change` program will not start, when that shows already.
+    hook_problem: Option<String>,
 }
 
 /// One source and what it holds now.
@@ -97,8 +102,14 @@ enum Found {
         images: usize,
         skipped: Vec<ScanWarning>,
     },
-    /// Whether the cache holds a version from an earlier run.
-    Remote { cached: bool },
+    /// Whether the cache holds a version from an earlier run, and why the
+    /// last fetch failed.
+    Remote {
+        cached: bool,
+        last_error: Option<String>,
+    },
+    /// A literal private or loopback host, which the daemon never fetches.
+    PrivateAddress,
 }
 
 /// Loads `file`, scans its local sources and looks its URLs up in `cache`.
@@ -131,22 +142,21 @@ pub fn check(file: &ConfigFile, cache_dir: &Path, cache: &Cache) -> Result<Repor
         config.styles[style]
             .sources
             .iter()
-            .map(|source| source_report(source, &cached))
+            .map(|source| source_report(source, &cached, cache))
             .collect()
     });
     Ok(Report {
         file: file.path.clone(),
         styles,
+        hook_problem: config.general.on_change.as_ref().and_then(hook_problem),
     })
 }
 
-fn source_report(source: &Source, cached: &BTreeSet<Url>) -> SourceReport {
+fn source_report(source: &Source, cached: &BTreeSet<Url>, cache: &Cache) -> SourceReport {
     match source {
         Source::Url(url) => SourceReport {
             name: fetch::redacted(url),
-            found: Found::Remote {
-                cached: cached.contains(url),
-            },
+            found: remote_found(url, cached, cache),
         },
         Source::Path(path) | Source::File(path) | Source::Dir { path, .. } => {
             let scan = scan::scan(std::slice::from_ref(source));
@@ -159,6 +169,48 @@ fn source_report(source: &Source, cached: &BTreeSet<Url>) -> SourceReport {
             }
         }
     }
+}
+
+fn remote_found(url: &Url, cached: &BTreeSet<Url>, cache: &Cache) -> Found {
+    if fetch::reserved_literal(url).is_some() {
+        return Found::PrivateAddress;
+    }
+    Found::Remote {
+        cached: cached.contains(url),
+        last_error: last_error(url, cache),
+    }
+}
+
+/// An unreadable `meta.toml` only loses the error text, so it is logged and
+/// the report goes on, as [`Cache::load`] does for a bad entry.
+fn last_error(url: &Url, cache: &Cache) -> Option<String> {
+    match cache.meta_blocking(url) {
+        Ok(meta) => meta.and_then(|meta| meta.last_error),
+        Err(error) => {
+            let url = fetch::redacted(url);
+            tracing::warn!("cached metadata of {url} not read: {error}");
+            None
+        }
+    }
+}
+
+/// Only a path is checked: a bare name is looked up in the `PATH` of the
+/// daemon's service, which is not this shell's.
+fn hook_problem(hook: &HookCommand) -> Option<String> {
+    let program = &hook.program;
+    if !program.is_absolute() {
+        return None;
+    }
+    let problem = match fs::metadata(program) {
+        Err(error) => error.to_string(),
+        Ok(found) if found.is_dir() => "is a directory".to_owned(),
+        Ok(found) if found.permissions().mode() & 0o111 == 0 => "is not executable".to_owned(),
+        Ok(_) => return None,
+    };
+    Some(format!(
+        "on_change program {}: {problem}",
+        program.display()
+    ))
 }
 
 /// One image per inode. A file reached twice, including through a symlink,
@@ -188,21 +240,37 @@ impl fmt::Display for Report {
                 writeln!(f, "  no sources")?;
             }
             for source in sources {
-                write!(f, "  {}: ", source.name)?;
-                match &source.found {
-                    Found::Local { images, skipped } => {
-                        let noun = if *images == 1 { "image" } else { "images" };
-                        writeln!(f, "{images} {noun}")?;
-                        for warning in skipped {
-                            let path = warning.path.display();
-                            writeln!(f, "    skipped {path}: {}", warning.reason)?;
-                        }
-                    }
-                    Found::Remote { cached: true } => writeln!(f, "remote, cached")?,
-                    Found::Remote { cached: false } => writeln!(f, "remote, not cached")?,
-                }
+                write!(f, "  {}: {}", source.name, source.found)?;
             }
         }
+        if let Some(problem) = &self.hook_problem {
+            writeln!(f, "warning: {problem}")?;
+        }
         Ok(())
+    }
+}
+
+/// The rest of a source's line, and the lines below it.
+impl fmt::Display for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Found::Local { images, skipped } => {
+                let noun = if *images == 1 { "image" } else { "images" };
+                writeln!(f, "{images} {noun}")?;
+                for warning in skipped {
+                    let path = warning.path.display();
+                    writeln!(f, "    skipped {path}: {}", warning.reason)?;
+                }
+                Ok(())
+            }
+            Found::Remote { cached, last_error } => {
+                let state = if *cached { "cached" } else { "not cached" };
+                match last_error {
+                    Some(error) => writeln!(f, "remote, {state} (last error: {error})"),
+                    None => writeln!(f, "remote, {state}"),
+                }
+            }
+            Found::PrivateAddress => writeln!(f, "remote, not fetched: private address"),
+        }
     }
 }

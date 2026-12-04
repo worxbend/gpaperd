@@ -10,8 +10,8 @@ use gpaperd_core::model::ModelInit;
 use gpaperd_core::style::Style;
 
 use crate::support::{
-    DEADLINE, World, alphabetical, armed, at, foreign_slot, id, init, light_showing, published,
-    running_world, six_shuffled, the_reply,
+    DEADLINE, World, alphabetical, armed, at, blob, cache_loaded, foreign_slot, id, init,
+    light_showing, published, remote_config, running_world, six_shuffled, the_reply,
 };
 
 fn ban(target: StyleTarget) -> Command {
@@ -284,6 +284,26 @@ fn unban_of_the_only_image_lets_a_keep_current_style_rotate_again() {
     let trace = world.ask(at(30), 3, Command::Unban(id("/l/a.jpg")));
 
     assert_eq!(armed(&trace).last(), Some(&Some(at(910))));
+}
+
+#[test]
+fn unban_takes_a_url_in_the_form_status_prints_it() {
+    let secret = "https://user:pw@example.com/dawn.jpg?token=SECRET";
+    let remote = blob(secret, 1);
+    let mut world = World::new(init(remote_config(&[secret], &[]), &[], &["/d/a.jpg"]));
+    world.start(at(0), Style::Light);
+    world.run(at(0), cache_loaded(std::slice::from_ref(&remote)));
+    world.ask(at(10), 1, ban(StyleTarget::Light));
+    assert_eq!(banned(&world), ids(&[secret]));
+
+    let trace = world.ask(
+        at(20),
+        2,
+        Command::Unban(id("https://example.com/dawn.jpg")),
+    );
+
+    assert_eq!(the_reply(&trace), &Reply::Done);
+    assert!(banned(&world).is_empty());
 }
 
 #[test]

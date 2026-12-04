@@ -32,6 +32,14 @@ pub(crate) struct KeyState {
     /// An external-change pause held when the lock pause replaced it. It
     /// holds again once the lock is lifted, and it is saved meanwhile.
     pub(crate) paused_under_lock: bool,
+    /// `gpaperctl restore` gave the key back, and the daemon has not written
+    /// it since. `written` is `None` before a run's first write too, so it
+    /// cannot tell a restore apart. Saved, so a restart keeps it.
+    pub(crate) handed_back: bool,
+    /// What GNOME reported for the key when the daemon last wrote it while
+    /// no URI of its own was on record: the user's value, or the last run's.
+    /// A kill before that write lands leaves it in the key.
+    pub(crate) reported_before_write: Option<String>,
 }
 
 /// When a key that something else changed is written back.
@@ -158,15 +166,29 @@ impl KeyState {
         }
     }
 
-    /// Records that the daemon wrote `uri` to the key. A retry keeps
-    /// `before_write`: the write that failed never replaced it.
-    pub(crate) fn record_write(&mut self, uri: String) {
+    /// What the key held before the last write, as far as this run knows:
+    /// the URI on record before it, or else what GNOME reported for the key
+    /// when no URI was on record.
+    pub(crate) fn value_before_write(&self) -> Option<&str> {
+        self.before_write
+            .as_deref()
+            .or(self.reported_before_write.as_deref())
+    }
+
+    /// Records that the daemon wrote `uri` to the key, which GNOME last
+    /// reported to hold `reported`. A retry keeps `before_write`: the write
+    /// that failed never replaced it.
+    pub(crate) fn record_write(&mut self, uri: String, reported: Option<&str>) {
         let previous = self.written.replace(uri);
+        if previous.is_none() {
+            self.reported_before_write = reported.map(str::to_owned);
+        }
         if self.reassert != Some(Reassert::RetryNow) {
             self.before_write = previous;
         }
         self.reassert = None;
         self.awaits_report = true;
+        self.handed_back = false;
     }
 
     /// Lets a key that waits for the next tick be written back with the next
@@ -228,6 +250,7 @@ impl KeyState {
     /// an external change.
     pub(crate) fn hand_back(&mut self) {
         self.written = None;
+        self.handed_back = true;
         self.paused_under_lock = false;
         self.settle();
         self.flips.clear();
@@ -308,7 +331,7 @@ mod tests {
     #[test]
     fn a_key_waiting_for_a_retry_still_holds_what_gnome_reported_before() {
         let mut key = written("file:///before");
-        key.record_write("file:///refused".to_owned());
+        key.record_write("file:///refused".to_owned(), None);
         key.reassert = Some(Reassert::Retry(at(60)));
         let reported = Some("file:///before");
 
@@ -338,7 +361,7 @@ mod tests {
     #[test]
     fn a_report_sent_before_the_write_is_no_news_until_gnome_reports_anew() {
         let mut key = written("file:///before");
-        key.record_write("file:///written".to_owned());
+        key.record_write("file:///written".to_owned(), None);
         let reported = Some("file:///before");
 
         assert_eq!(key.change("file:///before", reported), None);
@@ -354,7 +377,7 @@ mod tests {
     #[test]
     fn a_retry_called_off_puts_the_uri_before_the_failed_write_back_on_record() {
         let mut locked = written("file:///before");
-        locked.record_write("file:///refused".to_owned());
+        locked.record_write("file:///refused".to_owned(), None);
         locked.reassert = Some(Reassert::Retry(at(60)));
         let mut taken = locked.clone();
 
@@ -392,7 +415,7 @@ mod tests {
         let mut key = KeyState::default();
         assert!(key.owes("file:///slot"));
 
-        key.record_write("file:///slot".to_owned());
+        key.record_write("file:///slot".to_owned(), None);
 
         assert!(!key.owes("file:///slot"));
         assert!(key.owes("file:///image.jpg"));
@@ -403,7 +426,7 @@ mod tests {
         let mut key = written("file:///slot");
         key.reassert = Some(Reassert::Now);
 
-        key.record_write("file:///slot".to_owned());
+        key.record_write("file:///slot".to_owned(), None);
 
         assert!(!key.owes("file:///slot"));
     }

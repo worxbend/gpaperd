@@ -4,6 +4,7 @@
 use std::time::{Duration, SystemTime};
 
 use gpaperd_core::config::{Config, ExternalChangePolicy, PictureOptions};
+use gpaperd_core::control::{Command, StyleTarget};
 use gpaperd_core::event::{Effect, Pause};
 use gpaperd_core::step::step;
 use gpaperd_core::style::{PerStyle, Style};
@@ -12,6 +13,7 @@ use crate::support::{
     CLOCK_CHANGED, DEADLINE, World, alphabetical, armed, at, count, dark_folder_starts_broken,
     init, is_publish, is_set_keys, is_watch, keys_changed, keys_pointed, keys_written, probed,
     published, reported, running_world, slot_uris, started, two_folders, two_folders_with,
+    user_keys,
 };
 
 /// A wallpaper that the user picked in Settings.
@@ -203,6 +205,37 @@ fn a_restart_that_finds_the_key_at_the_slot_again_is_not_paused() {
     assert!(!is_paused(&second, Style::Light));
     // The scans are asked for first, as at every start.
     assert!(at_start[..2].iter().all(is_watch));
+}
+
+#[test]
+fn a_key_changed_while_stopped_is_an_external_change_at_start() {
+    let first = running_world();
+    let mut second = first.restart(two_folders());
+    second.keys.picture_uri = PICKED.to_owned();
+
+    let at_start = second.start(at(200), Style::Light);
+
+    assert_eq!(
+        reported(&at_start).paused.light,
+        Some(Pause::ExternalChange)
+    );
+    assert_eq!(keys_pointed(&at_start), [[Style::Dark]]);
+    assert_eq!(second.keys.picture_uri, PICKED);
+}
+
+#[test]
+fn reassert_now_writes_a_key_changed_while_stopped_back_after_a_second() {
+    let first = running_with(ExternalChangePolicy::ReassertNow);
+    let mut second = first.restart(two_folders_with(policy(ExternalChangePolicy::ReassertNow)));
+    second.keys.picture_uri = PICKED.to_owned();
+
+    let at_start = second.start(at(200), Style::Light);
+    let a_second_later = second.run(at(201), DEADLINE);
+
+    assert_eq!(keys_pointed(&at_start), [[Style::Dark]]);
+    assert_eq!(armed(&at_start).last(), Some(&Some(at(201))));
+    assert_eq!(keys_pointed(&a_second_later), [[Style::Light]]);
+    assert_eq!(second.keys.picture_uri, slot_uris().light);
 }
 
 #[test]
@@ -425,4 +458,49 @@ fn a_restart_with_every_style_paused_writes_no_picture_options() {
 
     assert_eq!(count(&at_start, is_set_keys), 0);
     assert_eq!(second.keys.picture_options, "centered");
+}
+
+#[test]
+fn a_bare_resume_after_a_settings_pick_writes_both_keys_back() {
+    let mut world = running_world();
+    world.keys.picture_uri = PICKED.to_owned();
+    world.keys.picture_uri_dark = Some(PICKED.to_owned());
+    world.run(at(100), keys_changed(world.keys.clone()));
+
+    let trace = world.ask(at(200), 1, Command::Resume(StyleTarget::Visible));
+
+    let slots = slot_uris();
+    assert_eq!(reported(&trace).paused, PerStyle::default());
+    assert_eq!(world.keys.picture_uri, slots.light);
+    assert_eq!(world.keys.picture_uri_dark, Some(slots.dark.clone()));
+}
+
+#[test]
+fn a_kill_before_the_first_key_write_is_no_external_change() {
+    // The state file names the slots, but the keys still hold the user's
+    // wallpapers: the process died between the save and the key write.
+    let first = running_world();
+    let mut second = first.restart(two_folders());
+    second.keys = user_keys();
+
+    let at_start = second.start(at(200), Style::Light);
+
+    let slots = slot_uris();
+    assert_eq!(reported(&at_start).paused, PerStyle::default());
+    assert_eq!(second.keys.picture_uri, slots.light);
+    assert_eq!(second.keys.picture_uri_dark, Some(slots.dark.clone()));
+}
+
+#[test]
+fn a_kill_before_the_key_write_of_a_resume_after_restore_is_no_external_change() {
+    let mut first = running_world();
+    first.ask(at(10), 1, Command::Restore);
+    first.ask(at(20), 2, Command::Resume(StyleTarget::Both));
+    let mut second = first.restart(two_folders());
+    second.keys = user_keys();
+
+    let at_start = second.start(at(200), Style::Light);
+
+    assert_eq!(reported(&at_start).paused, PerStyle::default());
+    assert_eq!(second.keys.picture_uri, slot_uris().light);
 }

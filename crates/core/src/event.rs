@@ -474,3 +474,37 @@ pub enum Pause {
     /// turns the setting off. Not saved.
     ScreenLocked,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Pause;
+
+    /// gpaperctl(1) lists these names for `paused` in `status --json`. The
+    /// renaming is serde's, so any serde format shows the same names.
+    #[test]
+    fn each_pause_serialises_to_the_name_the_man_page_lists() {
+        let names = [
+            (Pause::User, "user"),
+            (Pause::ExternalChange, "external-change"),
+            (Pause::LockedKey, "locked-key"),
+            (Pause::NoKey, "no-key"),
+            (Pause::ScreenLocked, "screen-locked"),
+        ];
+        for (pause, name) in names {
+            // Fails to compile when a variant is added, so the list above
+            // and the man page get the new name.
+            match pause {
+                Pause::User
+                | Pause::ExternalChange
+                | Pause::LockedKey
+                | Pause::NoKey
+                | Pause::ScreenLocked => {}
+            }
+            assert_eq!(
+                toml::Value::try_from(pause).unwrap(),
+                toml::Value::String(name.to_owned()),
+                "{pause:?}"
+            );
+        }
+    }
+}

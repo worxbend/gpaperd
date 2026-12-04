@@ -21,6 +21,9 @@ pub struct Paths {
     pub state_file: PathBuf,
     /// `$XDG_CACHE_HOME/gpaperd/remote`: one directory per remote URL.
     pub remote_cache_dir: PathBuf,
+    /// `$XDG_CACHE_HOME/thumbnails`: the shared thumbnail cache, where
+    /// GNOME Settings keeps its previews of the slots.
+    pub thumbnails_dir: PathBuf,
     /// `$HOME`. Expands `~` in the config.
     pub home_dir: PathBuf,
 }
@@ -65,6 +68,7 @@ impl Paths {
                 .join(SETTINGS_TILE_NAME),
             state_file: app_dir("XDG_STATE_HOME", ".local/state").join("state.json"),
             remote_cache_dir: app_dir("XDG_CACHE_HOME", ".cache").join("remote"),
+            thumbnails_dir: base_dir("XDG_CACHE_HOME", ".cache").join("thumbnails"),
             home_dir,
         })
     }
@@ -119,6 +123,7 @@ mod tests {
                     .into(),
                 state_file: "/home/u/.local/state/gpaperd/state.json".into(),
                 remote_cache_dir: "/home/u/.cache/gpaperd/remote".into(),
+                thumbnails_dir: "/home/u/.cache/thumbnails".into(),
                 home_dir: "/home/u".into(),
             }
         );
@@ -144,6 +149,7 @@ mod tests {
                 settings_tile: "/x/data/gnome-background-properties/gpaperd.xml".into(),
                 state_file: "/x/state/gpaperd/state.json".into(),
                 remote_cache_dir: "/x/cache/gpaperd/remote".into(),
+                thumbnails_dir: "/x/cache/thumbnails".into(),
                 home_dir: "/home/u".into(),
             }
         );

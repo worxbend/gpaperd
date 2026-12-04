@@ -14,6 +14,7 @@ use gpaperd_core::catalog::ItemId;
 use gpaperd_core::config::HookCommand;
 use gpaperd_core::event::{HookEvent, HookRun};
 use gpaperd_core::style::Style;
+use gpaperd_daemon::fetch::loggable;
 use gpaperd_daemon::hook::{Hooks, OVERLAP_WARNING_PERIOD};
 use tempfile::TempDir;
 use tracing::subscriber::DefaultGuard;
@@ -100,11 +101,11 @@ fn sh(script: &str, args: &[&Path]) -> HookCommand {
     }
 }
 
-fn hook_run(command: HookCommand, event: HookEvent) -> HookRun {
+fn hook_run(command: HookCommand, event: HookEvent, style: Style) -> HookRun {
     HookRun {
         command,
         event,
-        style: Style::Dark,
+        style,
         item: ItemId::new("/walls/night sky.png"),
         path: Some(PathBuf::from("/walls/night sky.png")),
         visible: false,
@@ -126,7 +127,11 @@ fn the_command_gets_the_image_in_its_variables() {
         let saved = dir.path().join("variables");
         let mut hooks = Hooks::default();
 
-        let run = hook_run(sh(SAVE_VARIABLES, &[&saved]), HookEvent::Changed);
+        let run = hook_run(
+            sh(SAVE_VARIABLES, &[&saved]),
+            HookEvent::Changed,
+            Style::Dark,
+        );
         hooks.run(run, Instant::now());
 
         eventually("the variables", || saved.exists()).await;
@@ -151,7 +156,11 @@ fn a_run_without_a_path_has_no_gpaperd_path() {
         let run = HookRun {
             path: None,
             visible: true,
-            ..hook_run(sh(SAVE_VARIABLES, &[&saved]), HookEvent::Switched)
+            ..hook_run(
+                sh(SAVE_VARIABLES, &[&saved]),
+                HookEvent::Switched,
+                Style::Dark,
+            )
         };
 
         hooks.run(run, Instant::now());
@@ -169,6 +178,34 @@ fn a_run_without_a_path_has_no_gpaperd_path() {
 }
 
 #[test]
+fn a_remote_image_id_is_redacted_like_status() {
+    on_runtime(async {
+        let dir = TempDir::new().expect("create a temp dir");
+        let saved = dir.path().join("variables");
+        let mut hooks = Hooks::default();
+        let item = ItemId::new("https://user:pw@example.com/r?token=SECRET");
+        let run = HookRun {
+            item: item.clone(),
+            path: None,
+            ..hook_run(
+                sh(SAVE_VARIABLES, &[&saved]),
+                HookEvent::Changed,
+                Style::Dark,
+            )
+        };
+
+        hooks.run(run, Instant::now());
+
+        eventually("the variables", || saved.exists()).await;
+        let variables = fs::read_to_string(&saved).expect("read the variables");
+        let expected = format!("GPAPERD_ID={}\n", loggable(&item));
+        assert!(variables.contains(&expected), "{variables}");
+        assert!(!variables.contains("SECRET"), "{variables}");
+        assert!(!variables.contains("pw@"), "{variables}");
+    });
+}
+
+#[test]
 fn a_program_that_does_not_start_is_logged_with_its_reason() {
     let log = LogBook::default();
     let _route = log.collect_this_threads_log();
@@ -179,7 +216,10 @@ fn a_program_that_does_not_start_is_logged_with_its_reason() {
             args: Vec::new(),
         };
 
-        hooks.run(hook_run(command, HookEvent::Changed), Instant::now());
+        hooks.run(
+            hook_run(command, HookEvent::Changed, Style::Dark),
+            Instant::now(),
+        );
 
         let text = log.text();
         assert!(text.contains("on_change did not start"), "{text}");
@@ -196,7 +236,7 @@ fn a_failing_command_is_logged_with_its_exit_status_and_not_its_variables() {
         let mut hooks = Hooks::default();
 
         hooks.run(
-            hook_run(sh("exit 3", &[]), HookEvent::Changed),
+            hook_run(sh("exit 3", &[]), HookEvent::Changed, Style::Dark),
             Instant::now(),
         );
 
@@ -219,22 +259,45 @@ fn overlapping_runs_of_one_event_kind_warn_at_most_once_a_minute() {
         let start = Instant::now();
         let overlapping = "on_change starts while earlier runs still run";
 
-        hooks.run(hook_run(waits(), HookEvent::Changed), start);
-        hooks.run(hook_run(waits(), HookEvent::Switched), start);
+        hooks.run(hook_run(waits(), HookEvent::Changed, Style::Dark), start);
+        hooks.run(hook_run(waits(), HookEvent::Switched, Style::Dark), start);
         assert_eq!(log.times_logged(overlapping), 0, "{}", log.text());
 
-        hooks.run(hook_run(waits(), HookEvent::Changed), start);
+        hooks.run(hook_run(waits(), HookEvent::Changed, Style::Dark), start);
         hooks.run(
-            hook_run(waits(), HookEvent::Changed),
+            hook_run(waits(), HookEvent::Changed, Style::Dark),
             start + OVERLAP_WARNING_PERIOD / 2,
         );
         assert_eq!(log.times_logged(overlapping), 1, "{}", log.text());
 
         hooks.run(
-            hook_run(waits(), HookEvent::Changed),
+            hook_run(waits(), HookEvent::Changed, Style::Dark),
             start + OVERLAP_WARNING_PERIOD,
         );
         assert_eq!(log.times_logged(overlapping), 2, "{}", log.text());
+
+        fs::write(&release, b"").expect("release the runs");
+    });
+}
+
+#[test]
+fn changed_runs_for_the_two_styles_do_not_count_as_overlapping() {
+    let log = LogBook::default();
+    let _route = log.collect_this_threads_log();
+    on_runtime(async {
+        let dir = TempDir::new().expect("create a temp dir");
+        let release = dir.path().join("release");
+        let waits = || sh(WAIT_FOR_RELEASE, &[&release]);
+        let mut hooks = Hooks::default();
+        let now = Instant::now();
+        let overlapping = "on_change starts while earlier runs still run";
+
+        hooks.run(hook_run(waits(), HookEvent::Changed, Style::Light), now);
+        hooks.run(hook_run(waits(), HookEvent::Changed, Style::Dark), now);
+        assert_eq!(log.times_logged(overlapping), 0, "{}", log.text());
+
+        hooks.run(hook_run(waits(), HookEvent::Changed, Style::Light), now);
+        assert_eq!(log.times_logged(overlapping), 1, "{}", log.text());
 
         fs::write(&release, b"").expect("release the runs");
     });
@@ -247,13 +310,13 @@ fn a_run_that_ended_does_not_count_as_overlapping() {
     on_runtime(async {
         let mut hooks = Hooks::default();
         hooks.run(
-            hook_run(sh("true", &[]), HookEvent::Changed),
+            hook_run(sh("true", &[]), HookEvent::Changed, Style::Dark),
             Instant::now(),
         );
         eventually("the end of the first run", || log.logged("on_change ended")).await;
 
         hooks.run(
-            hook_run(sh("true", &[]), HookEvent::Changed),
+            hook_run(sh("true", &[]), HookEvent::Changed, Style::Dark),
             Instant::now(),
         );
 

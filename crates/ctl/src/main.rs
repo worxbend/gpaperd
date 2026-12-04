@@ -18,7 +18,7 @@ use zbus::proxy::CacheProperties;
 use zbus::{DBusError, connection, fdo};
 
 #[derive(Debug, Parser)]
-#[command(version, about = "Control a running gpaperd")]
+#[command(name = "gpaperctl", version, about = "Control a running gpaperd")]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -77,6 +77,7 @@ enum Failure {
     /// Nobody owns the daemon's bus name.
     NotRunning,
     /// The daemon owns its name but sent no answer within [`CALL_TIMEOUT`].
+    /// It may have taken the command, so the outcome is unknown.
     NoAnswer,
     /// The session bus itself cannot be reached.
     NoBus(zbus::Error),
@@ -124,7 +125,10 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Failure::NotRunning => f.write_str("gpaperd is not running"),
-            Failure::NoAnswer => f.write_str("gpaperd did not answer"),
+            Failure::NoAnswer => f.write_str(
+                "gpaperd did not answer; the command may still have been carried out, \
+                 check gpaperctl status",
+            ),
             Failure::NoBus(error) => write!(f, "cannot reach the session bus: {error}"),
             Failure::NoImage { image, reason } => write!(
                 f,
@@ -188,7 +192,7 @@ async fn run(command: Cmd) -> Result<String, Failure> {
         Cmd::Previous(arg) => daemon.previous(arg.style.as_str()).await,
         Cmd::Set { style, image } => daemon.set(style.style.as_str(), &image_id(&image)?).await,
         Cmd::Ban(arg) => daemon.ban(arg.style.as_str()).await,
-        Cmd::Unban { id } => daemon.unban(&id).await,
+        Cmd::Unban { id } => daemon.unban(&unban_id(&id)).await,
         Cmd::Favorite(arg) => daemon.favorite(arg.style.as_str()).await,
         Cmd::Pause(arg) => daemon.pause(arg.style.as_str()).await,
         Cmd::Resume(arg) => daemon.resume(arg.style.as_str()).await,
@@ -218,6 +222,21 @@ fn image_id(image: &str) -> Result<String, Failure> {
     path.into_os_string()
         .into_string()
         .map_err(|_| no_image("the path is not UTF-8".to_owned()))
+}
+
+/// The `id` that `Unban` takes for `id`. Ban ids are canonical catalog
+/// ids, so a path is made canonical as [`image_id`] does. A banned file
+/// may be gone, so then the path is only made absolute. When neither
+/// works, the text goes as typed and the daemon explains why it refuses.
+fn unban_id(id: &str) -> String {
+    if id.contains("://") {
+        return id.to_owned();
+    }
+    fs::canonicalize(id)
+        .or_else(|_| std::path::absolute(id))
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| id.to_owned())
 }
 
 async fn reload(daemon: &Gpaperd1Proxy<'_>) -> Result<String, Failure> {
@@ -293,6 +312,53 @@ mod tests {
             id: "/pics/gone.jpg".to_owned(),
         };
         assert_eq!(parsed, Some(expected));
+    }
+
+    #[test]
+    fn unban_id_follows_a_symlinked_dir_to_the_canonical_path() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let real = root.path().join("pics");
+        fs::create_dir(&real).expect("dir");
+        fs::write(real.join("a.jpg"), b"x").expect("file");
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let typed = link.join("a.jpg");
+        let canonical = fs::canonicalize(real.join("a.jpg")).expect("canonical");
+        assert_eq!(
+            unban_id(typed.to_str().expect("utf-8")),
+            canonical.to_str().expect("utf-8")
+        );
+    }
+
+    #[test]
+    fn unban_id_makes_a_relative_existing_file_absolute() {
+        // Cargo runs unit tests in the package root, so no chdir is needed.
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs");
+        let canonical = fs::canonicalize(manifest).expect("canonical");
+        assert_eq!(unban_id("src/main.rs"), canonical.to_str().expect("utf-8"));
+    }
+
+    #[test]
+    fn unban_id_keeps_a_missing_absolute_file() {
+        assert_eq!(unban_id("/no/such/dir/gone.jpg"), "/no/such/dir/gone.jpg");
+    }
+
+    #[test]
+    fn unban_id_keeps_a_url_as_typed() {
+        assert_eq!(
+            unban_id("http://Example.com/a.jpg"),
+            "http://Example.com/a.jpg"
+        );
+    }
+
+    #[test]
+    fn version_names_the_binary() {
+        use clap::CommandFactory;
+        let command = Cli::command();
+        assert_eq!(command.get_name(), "gpaperctl");
+        let version = command.render_version();
+        assert!(version.starts_with("gpaperctl "), "{version}");
     }
 
     #[test]
@@ -402,7 +468,11 @@ mod tests {
         let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
         let error = zbus::Error::InputOutput(std::sync::Arc::new(timed_out));
         let failure = Failure::from_call(error);
-        assert_eq!(failure.to_string(), "gpaperd did not answer");
+        assert_eq!(
+            failure.to_string(),
+            "gpaperd did not answer; the command may still have been carried out, \
+             check gpaperctl status"
+        );
     }
 
     #[test]

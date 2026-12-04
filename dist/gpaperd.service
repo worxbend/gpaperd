@@ -34,9 +34,12 @@ Slice=background.slice
 Nice=10
 NoNewPrivileges=yes
 # Optional, test first: in user units these imply PrivateUsers=yes and
-# need unprivileged user namespaces.
+# need unprivileged user namespaces. Add favorites_dir and every folder an
+# on_change hook writes to, or those writes fail with EROFS. Run gpaperd
+# once without these lines so the folders exist: "-" skips a missing folder
+# instead of failing the start, but gpaperd then cannot create it.
 #ProtectSystem=strict
-#ReadWritePaths=%h/.local/share/gpaperd %h/.local/state/gpaperd %h/.cache/gpaperd
+#ReadWritePaths=-%h/.local/share/gpaperd -%h/.local/state/gpaperd -%h/.cache/gpaperd -%h/.local/share/gnome-background-properties
 
 [Install]
 WantedBy=graphical-session.target

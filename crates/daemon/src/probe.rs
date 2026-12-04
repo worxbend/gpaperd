@@ -273,6 +273,9 @@ impl Prober {
     ///    [`BadReason::Truncated`], and that is not remembered. The header
     ///    alone does not show a cut-off file: glycin 4.0.5 loads a PNG, a
     ///    WebP and a JPEG XL that are cut short, and fails only on the frame.
+    ///    It decodes a cut-off JPEG without an error, as grey where the data
+    ///    is missing. So a JPEG must also reach its end-of-image marker, else
+    ///    it is [`BadReason::Undecodable`] the same way.
     ///
     /// A failed decode of a file that is still being written is
     /// [`BadReason::Truncated`] instead: its stamp changed while the check
@@ -342,6 +345,11 @@ impl Prober {
         if let Err(error) = image.next_frame().await {
             return Err(self.refused(path, stamp, error).await);
         }
+        if image.mime_type() == glycin::config::MimeType::JPEG
+            && !off_thread(path, reaches_jpeg_end).await?
+        {
+            return Err(self.rejected(path, stamp, CUT_OFF_JPEG.to_owned()).await);
+        }
         self.remember(stamp, Ok(dimensions));
         Ok(())
     }
@@ -350,16 +358,25 @@ impl Prober {
     /// answer when it is final: the file is not changing, and glycin did not
     /// just run out of time.
     async fn refused(&self, path: &Path, before: FileStamp, error: glycin::Error) -> BadReason {
+        // A timeout says nothing about the content. `Truncated` is retried.
+        // `Undecodable` would stick until the stamp changes.
+        if error.is_timeout() {
+            return BadReason::Truncated;
+        }
+        self.rejected(path, before, first_line(&error)).await
+    }
+
+    /// Why a file whose content is bad is refused. `Undecodable` with `text`
+    /// is remembered, unless the file may still be written to: then it is
+    /// `Truncated`, which is checked again.
+    async fn rejected(&self, path: &Path, before: FileStamp, text: String) -> BadReason {
         let after = match off_thread(path, current_stamp).await {
             Ok(after) => after,
             Err(gone) => return gone,
         };
-        // A timeout says nothing about the content. `Truncated` is retried.
-        // `Undecodable` would stick until the stamp changes.
-        if is_unfinished(&before, &after, SystemTime::now()) || error.is_timeout() {
+        if is_unfinished(&before, &after, SystemTime::now()) {
             return BadReason::Truncated;
         }
-        let text = first_line(&error);
         self.remember(before, Err(text.clone()));
         BadReason::Undecodable(text)
     }
@@ -408,10 +425,10 @@ fn is_unfinished(before: &FileStamp, after: &FileStamp, now: SystemTime) -> bool
 
 /// Runs `inspect`, which blocks on the file system, off the caller's thread.
 /// Gives up after [`DECODE_TIMEOUT`], the same limit as a glycin step.
-async fn off_thread(
+async fn off_thread<T: Send + 'static>(
     path: &Path,
-    inspect: fn(&Path) -> Result<FileStamp, BadReason>,
-) -> Result<FileStamp, BadReason> {
+    inspect: fn(&Path) -> Result<T, BadReason>,
+) -> Result<T, BadReason> {
     inspect_within(path, inspect, DECODE_TIMEOUT).await
 }
 
@@ -423,11 +440,11 @@ async fn off_thread(
 /// syscall. The rotation must not wait with it. The read runs on a thread
 /// of its own, not in tokio's blocking pool, so stuck reads cannot fill
 /// that pool and starve the state writes that also use it.
-async fn inspect_within(
+async fn inspect_within<T: Send + 'static>(
     path: &Path,
-    inspect: fn(&Path) -> Result<FileStamp, BadReason>,
+    inspect: fn(&Path) -> Result<T, BadReason>,
     limit: Duration,
-) -> Result<FileStamp, BadReason> {
+) -> Result<T, BadReason> {
     let path = path.to_owned();
     let (send, read) = oneshot::channel();
     let started = thread::Builder::new()
@@ -477,6 +494,70 @@ fn read_header(path: &Path) -> io::Result<Vec<u8>> {
         .take(HEADER_LEN as u64)
         .read_to_end(&mut header)?;
     Ok(header)
+}
+
+/// The reason of a JPEG that [`jpeg_is_complete`] refuses.
+const CUT_OFF_JPEG: &str = "JPEG data ends before its end-of-image marker";
+
+/// Whether the JPEG at `path` reaches its end-of-image marker. Blocking I/O;
+/// reads the whole file.
+fn reaches_jpeg_end(path: &Path) -> Result<bool, BadReason> {
+    let bytes = fs::read(path).map_err(bad_reason)?;
+    Ok(jpeg_is_complete(&bytes))
+}
+
+/// Whether the JPEG in `bytes` reaches its end-of-image marker (EOI). Bytes
+/// after it are ignored: a motion photo appends a video there.
+///
+/// It walks the markers, not just the last bytes: an EXIF thumbnail is a
+/// JPEG of its own, with its own EOI, inside a segment that is skipped by
+/// its length.
+fn jpeg_is_complete(bytes: &[u8]) -> bool {
+    const SOI: u8 = 0xD8;
+    const EOI: u8 = 0xD9;
+    const TEM: u8 = 0x01;
+    if !bytes.starts_with(&[0xFF, SOI]) {
+        return false;
+    }
+    let mut at = 2;
+    loop {
+        let Some(code_at) = next_jpeg_marker(bytes, at) else {
+            return false;
+        };
+        match bytes[code_at] {
+            EOI => return true,
+            TEM | SOI => at = code_at + 1,
+            _ => {
+                let Some(&[high, low]) = bytes.get(code_at + 1..code_at + 3) else {
+                    return false;
+                };
+                let length = usize::from(u16::from_be_bytes([high, low]));
+                // The length counts its own two bytes. Less would never move on.
+                if length < 2 {
+                    return false;
+                }
+                at = code_at + 1 + length;
+            }
+        }
+    }
+}
+
+/// Where the code byte of the next JPEG marker at or after `from` is. `None`
+/// when the bytes run out first.
+///
+/// Entropy-coded data follows a scan header. In it, `FF 00` is a data byte
+/// and `FF D0` to `FF D7` are restart markers: none ends the scan. `FF FF`
+/// is fill before a marker. Other stray bytes are skipped, as decoders do.
+fn next_jpeg_marker(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    loop {
+        let ff = at + bytes.get(at..)?.iter().position(|&byte| byte == 0xFF)?;
+        match *bytes.get(ff + 1)? {
+            0xFF => at = ff + 1,
+            0x00 | 0xD0..=0xD7 => at = ff + 2,
+            _ => return Some(ff + 1),
+        }
+    }
 }
 
 /// `infer` has no QOI matcher.
@@ -971,6 +1052,62 @@ mod tests {
             freed.is_ok(),
             "other blocking work waited behind the stuck read"
         );
+    }
+
+    /// 16 x 12 pixels, made with ImageMagick: a baseline JPEG without EXIF.
+    const TINY_JPEG: &[u8] = include_bytes!("../tests/fixtures/tiny.jpg");
+
+    /// `main` with an EXIF segment right after its SOI that holds
+    /// [`TINY_JPEG`] as a thumbnail, as cameras write it.
+    fn with_exif_thumbnail(main: &[u8]) -> Vec<u8> {
+        let payload = [b"Exif\0\0".as_slice(), TINY_JPEG].concat();
+        let length = u16::try_from(payload.len() + 2).expect("thumbnail fits a segment");
+        [
+            &main[..2],
+            &[0xFF, 0xE1],
+            &length.to_be_bytes(),
+            &payload,
+            &main[2..],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn whole_jpeg_is_complete() {
+        assert!(jpeg_is_complete(TINY_JPEG));
+    }
+
+    #[test]
+    fn jpeg_cut_anywhere_is_not_complete() {
+        for cut in 0..TINY_JPEG.len() {
+            assert!(!jpeg_is_complete(&TINY_JPEG[..cut]), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_end_marker_are_ignored() {
+        let trailer = [TINY_JPEG, &[0xA5; 1024]].concat();
+
+        assert!(jpeg_is_complete(&trailer));
+    }
+
+    #[test]
+    fn end_marker_of_an_exif_thumbnail_does_not_end_the_image() {
+        let whole = with_exif_thumbnail(TINY_JPEG);
+        let cut_in_main_scan = &whole[..whole.len() - 3];
+
+        assert!(jpeg_is_complete(&whole));
+        assert!(!jpeg_is_complete(cut_in_main_scan));
+    }
+
+    #[test]
+    fn stuffed_bytes_restart_markers_and_fill_in_a_scan_are_data() {
+        let scan_header = b"\xff\xda\0\x08\x01\x01\0\0\x3f\0";
+        let data = b"\x12\xff\0\x34\xff\xd0\x56\xff\xff\xd1\x78";
+        let jpeg = [b"\xff\xd8".as_slice(), scan_header, data, b"\xff\xd9"].concat();
+
+        assert!(jpeg_is_complete(&jpeg));
+        assert!(!jpeg_is_complete(&jpeg[..jpeg.len() - 2]));
     }
 
     #[test]

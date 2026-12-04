@@ -61,8 +61,51 @@ jobs:
           path: gpaperd-*.tar.gz
           if-no-files-found: error
 
-  publish:
+  # Installs the x86_64 archive the way users do and checks it knows the
+  # features the docs teach, so a stale build is never published.
+  smoke:
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15 # no compile: 15 for the job
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: gpaperd-x86_64
+          path: assets
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libglib2.0-0t64 libseccomp2 libfontconfig1
+      # Temp XDG dirs and the keyfile backend keep the runner's own config
+      # and dconf out of the test.
+      - name: Install and check the release
+        run: |
+          (cd assets && sha256sum gpaperd-*.tar.gz > SHA256SUMS)
+          t=$(mktemp -d)
+          export HOME="$t/home" XDG_CONFIG_HOME="$t/config" \
+            XDG_DATA_HOME="$t/data" XDG_STATE_HOME="$t/state" \
+            XDG_CACHE_HOME="$t/cache" GSETTINGS_BACKEND=keyfile \
+            GPAPERD_RELEASE_BASE="file://$PWD/assets"
+          mkdir -p "$HOME"
+          sh scripts/install.sh --version "$GITHUB_REF_NAME" --no-start
+          bin="$HOME/.local/bin"
+          want="${GITHUB_REF_NAME#v}"
+          for tool in gpaperd gpaperctl; do
+            got=$("$bin/$tool" --version)
+            test "$got" = "$tool $want" ||
+              { echo "$tool --version says '$got', want '$tool $want'"; exit 1; }
+          done
+          # The checkout's example, not the archive's: it uses
+          # favorites_dir and on_change, as the docs do.
+          "$bin/gpaperd" --config dist/config.example.toml check-config
+          printf '[general]\ninterval = "7d"\n' > "$t/long-interval.toml"
+          "$bin/gpaperd" --config "$t/long-interval.toml" check-config
+          "$bin/gpaperctl" ban --help >/dev/null
+
+  publish:
+    needs: [build, smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 15 # no compile: 15 for the job
     permissions:

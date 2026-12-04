@@ -30,8 +30,31 @@ impl Turn<'_> {
         let previous = self.model.gnome_keys.clone();
         self.follow_keys(&keys);
         self.announce_landed_writes(&keys, previous.as_ref());
+        let is_newly_named = self.is_dirty_slot_newly_named(&keys, previous.as_ref());
+        // The refresh plan looks at what GNOME reports now.
         self.model.gnome_keys = Some(keys);
+        if is_newly_named {
+            self.plan_refresh();
+        }
         self.follow_locks();
+    }
+
+    /// Whether the visible style's key just moved onto its dirty slot, and
+    /// no refresh is in flight: the shell starts to watch the slot only now,
+    /// so a stale texture from before uri mode can be refreshed from here
+    /// on. A refresh planned before the key moved away is put off too.
+    fn is_dirty_slot_newly_named(
+        &self,
+        keys: &BackgroundKeys,
+        previous: Option<&BackgroundKeys>,
+    ) -> bool {
+        let style = self.model.visible;
+        let slot_uri = Some(self.model.slot_uris[style].as_str());
+        let state = &self.model.styles[style];
+        state.dirty_while_hidden
+            && !state.is_refreshing
+            && keys.uri(style) == slot_uri
+            && previous.and_then(|keys| keys.uri(style)) != slot_uri
     }
 
     /// GNOME's report that an administrator locked or unlocked a key.
@@ -279,7 +302,14 @@ impl Turn<'_> {
         // with another write.
         for style in Style::ALL {
             if let Some(uri) = &uris[style] {
-                self.model.styles[style].key.record_write(uri.clone());
+                let reported = self
+                    .model
+                    .gnome_keys
+                    .as_ref()
+                    .and_then(|keys| keys.uri(style));
+                self.model.styles[style]
+                    .key
+                    .record_write(uri.clone(), reported);
             }
         }
         // The user's original keys must be on disk before they are replaced.

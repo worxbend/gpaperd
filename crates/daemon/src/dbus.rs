@@ -9,6 +9,7 @@
 //!
 //! [`own_name`] serves the object and takes the bus name with `DO_NOT_QUEUE`
 //! alone, so a second daemon gets [`OwnError::AlreadyOwned`] and exits 0.
+//! [`own_name_within`] asks again for a while first.
 //! [`serve`] does that and hands the interpreter its [`ControlPort`]: the
 //! requests to feed to the core, and a queue for the core's [`BusNews`],
 //! which one task emits in order, so a slow bus never holds up the loop.
@@ -136,7 +137,9 @@ impl Control {
     /// `org.freedesktop.DBus.Error.Failed` when the interpreter is gone,
     /// dropped the request without a reply, or did not reply in time.
     /// The timeout closes the reply sender, so a command the interpreter
-    /// has not taken yet is not delivered.
+    /// has not taken yet is not delivered. One it has taken may already be
+    /// applied, for example while a state save stalls on disk, so the
+    /// outcome of a timeout is unknown.
     pub async fn ask(&self, command: Command) -> fdo::Result<Reply> {
         let (reply, answer) = oneshot::channel();
         self.requests
@@ -146,7 +149,8 @@ impl Control {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => Err(fdo::Error::Failed("gpaperd dropped the request".to_owned())),
             Err(_) => Err(fdo::Error::Failed(format!(
-                "gpaperd did not reply within {}s",
+                "gpaperd did not reply within {}s; the command may still have been \
+                 carried out, check gpaperctl status",
                 self.timeout.as_secs_f32()
             ))),
         }
@@ -364,14 +368,38 @@ pub async fn own_name_on(
     builder: connection::Builder<'_>,
     control: Control,
 ) -> Result<Connection, OwnError> {
+    own_name_within(builder, control, Duration::ZERO).await
+}
+
+/// How often [`own_name_within`] asks for the name again while it waits.
+const NAME_POLL: Duration = Duration::from_millis(250);
+
+/// As [`own_name_on`], but a name that another process holds is asked for
+/// again until `wait` is over: a restart's old process may outlive its stop
+/// timeout, and gives the name up only once it is gone.
+///
+/// # Errors
+///
+/// As [`own_name`]: [`OwnError::AlreadyOwned`] once `wait` is over.
+pub async fn own_name_within(
+    builder: connection::Builder<'_>,
+    control: Control,
+    wait: Duration,
+) -> Result<Connection, OwnError> {
     let connection = builder.serve_at(OBJECT_PATH, control).build().await?;
-    match connection
-        .request_name_with_flags(BUS_NAME, RequestNameFlags::DO_NOT_QUEUE)
-        .await
-    {
-        Ok(_) => Ok(connection),
-        Err(zbus::Error::NameTaken) => Err(OwnError::AlreadyOwned),
-        Err(error) => Err(OwnError::Bus(error)),
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match connection
+            .request_name_with_flags(BUS_NAME, RequestNameFlags::DO_NOT_QUEUE)
+            .await
+        {
+            Ok(_) => return Ok(connection),
+            Err(zbus::Error::NameTaken) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(NAME_POLL).await;
+            }
+            Err(zbus::Error::NameTaken) => return Err(OwnError::AlreadyOwned),
+            Err(error) => return Err(OwnError::Bus(error)),
+        }
     }
 }
 
@@ -544,19 +572,21 @@ impl ControlPort {
 }
 
 /// Serves the control interface on the bus that `builder` connects to, as
-/// [`own_name_on`] does, and starts the task that emits the news.
+/// [`own_name_within`] does with `wait`, and starts the task that emits the
+/// news.
 ///
 /// Keep the connection for as long as the interface should be served. Must
 /// run inside a tokio runtime.
 ///
 /// # Errors
 ///
-/// As [`own_name`].
+/// As [`own_name_within`].
 pub async fn serve(
     builder: connection::Builder<'_>,
+    wait: Duration,
 ) -> Result<(Connection, ControlPort), OwnError> {
     let (request_sender, requests) = mpsc::unbounded_channel();
-    let connection = own_name_on(builder, Control::new(request_sender)).await?;
+    let connection = own_name_within(builder, Control::new(request_sender), wait).await?;
     let control = control_ref(&connection).await?;
     let (news, news_inbox) = mpsc::unbounded_channel();
     tokio::spawn(serve_news(control, news_inbox));

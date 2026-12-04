@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -163,13 +163,30 @@ async fn start(paths: Paths) -> Result<(), Failure> {
     serve(config, config_watch, paths, control, screen_lock).await
 }
 
+/// How long a start under systemd waits for another gpaperd to give up the
+/// bus name. A restart's old process can outlive the unit's
+/// `TimeoutStopSec` and its `SIGKILL` under an I/O stall; without the wait
+/// the new one would exit and leave no daemon once the old one is gone.
+/// Well inside `TimeoutStartSec`. A start by hand does not wait.
+const NAME_WAIT: Duration = Duration::from_secs(15);
+
+/// [`NAME_WAIT`] when systemd runs gpaperd (`NOTIFY_SOCKET` is set), else
+/// no wait.
+fn name_wait() -> Duration {
+    if environment("NOTIFY_SOCKET").is_some() {
+        NAME_WAIT
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Serves the control interface on the session bus. `None` when another
-/// gpaperd owns the name. A bus that cannot be reached is logged, and the
+/// gpaperd still owns the name after [`name_wait`]. A bus that cannot be reached is logged, and the
 /// daemon runs without the control interface. So does a bus that goes away
 /// later: the daemon keeps rotating, and GLib's own session connection is
 /// kept from stopping it (see `gnome.rs`).
 async fn control_interface() -> Option<(Option<zbus::Connection>, ControlPort)> {
-    match dbus::serve(zbus::connection::Builder::session()).await {
+    match dbus::serve(zbus::connection::Builder::session(), name_wait()).await {
         Ok((connection, control)) => Some((Some(connection), control)),
         Err(OwnError::AlreadyOwned) => {
             tracing::info!("gpaperd is already running in this session: exiting");
@@ -386,6 +403,7 @@ mod tests {
             settings_tile: dir.path().join("gpaperd.xml"),
             state_file: dir.path().join("state.json"),
             remote_cache_dir: dir.path().join("remote"),
+            thumbnails_dir: dir.path().join("thumbnails"),
             home_dir: dir.path().to_path_buf(),
         };
         (dir, paths)

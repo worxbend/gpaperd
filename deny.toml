@@ -11,6 +11,9 @@ all-features = true
 # Any advisory that applies fails the check, unmaintained and unsound
 # crates included. Add an `ignore` entry with a reason only after reading it.
 yanked = "deny"
+# cargo-deny 0.22 checks unmaintained advisories only for direct
+# dependencies by default; keep transitive crates in scope.
+unmaintained = "all"
 ignore = [
     # Unmaintained, no fix: each comes in through glycin 4.0.5, the latest
     # release, which still uses zbus 5. Drop these when glycin moves on.

@@ -265,6 +265,7 @@ impl World {
                 .join("data/gnome-background-properties/gpaperd.xml"),
             state_file: self.root.join("state/gpaperd/state.json"),
             remote_cache_dir: self.root.join("cache/gpaperd/remote"),
+            thumbnails_dir: self.root.join("cache/thumbnails"),
             home_dir: self.root.clone(),
         }
     }
@@ -370,7 +371,7 @@ impl World {
     /// name until it is dropped.
     pub async fn start_daemon_on_bus(&self, bus_address: &str, seed: u64) -> Daemon {
         let builder = zbus::connection::Builder::address(bus_address);
-        let (connection, control) = dbus::serve(builder)
+        let (connection, control) = dbus::serve(builder, Duration::ZERO)
             .await
             .expect("serve the control interface");
         let file = self.config_file();

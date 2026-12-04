@@ -1,4 +1,6 @@
 # Example config for gpaperd. Copy it to ~/.config/gpaperd/config.toml.
+# Needs gpaperd 0.2.0 or newer: older releases refuse favorites_dir and
+# on_change, and intervals over 1h.
 #
 # gpaperd applies an edit of this file while it runs. A file that does not
 # parse is reported in the log with line and column, and the running config

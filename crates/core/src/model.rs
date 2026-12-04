@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::catalog::{
-    BadReason, Catalog, CatalogDelta, Check, FileId, FsChange, Item, ItemId, LocalFile, Origin,
-    Version,
+    AmbiguousId, BadReason, Catalog, CatalogDelta, Check, FileId, FsChange, Item, ItemId,
+    LocalFile, Origin, Version,
 };
 use crate::config::{ApplyMode, Config, EmptyStylePolicy, Order, PictureOptions, Source};
 use crate::control::{
@@ -76,9 +76,9 @@ pub struct StylePersisted {
     /// until the first scan after the start from one. The round then showed
     /// every image of that scan that it does not hold, and none joins it.
     pub shown: Option<Vec<ItemId>>,
-    /// The slot was written while its style was hidden, so the shell may
-    /// hold a stale texture for it: republish it after the next switch to
-    /// the style.
+    /// The slot was written while the shell did not watch it: its style was
+    /// hidden, or its key still named the image of uri mode. The shell may
+    /// hold a stale texture for it: republish it once the style is shown.
     pub dirty_while_hidden: bool,
     /// An external key change paused the style
     /// ([`Pause::ExternalChange`]).
@@ -92,6 +92,14 @@ pub struct StylePersisted {
     /// the key is the user's. In uri mode it names an image, so the next run
     /// needs it to tell the daemon's value from someone else's.
     pub key_uri: Option<String>,
+    /// What the key held before the write that `key_uri` names: a kill
+    /// before that write lands leaves it in the key, and that is no
+    /// external change.
+    pub key_uri_before: Option<String>,
+    /// `gpaperctl restore` handed the key back, and no write or resume has
+    /// taken it since. A bare `gpaperctl resume` then ends the pauses of
+    /// both styles, also after a restart and a pick of the Settings tile.
+    pub handed_back: bool,
 }
 
 /// Everything [`Model::new`] needs.
@@ -141,7 +149,7 @@ pub struct Model {
     /// The style on screen. Light until `Started` says otherwise.
     pub(crate) visible: Style,
     pub(crate) original_keys: Option<BackgroundKeys>,
-    slot_uris: PerStyle<String>,
+    pub(crate) slot_uris: PerStyle<String>,
     remote_cache_dir: PathBuf,
     rng: SmallRng,
     pub(crate) phase: Phase,
@@ -217,8 +225,8 @@ pub(crate) struct StyleState {
     /// The rotation in flight.
     pub(crate) rotation: Option<Rotation>,
     pub(crate) key: KeyState,
-    /// The slot was written while the style was hidden, so the shell may
-    /// hold a stale texture for it.
+    /// The slot was written while the shell did not watch it, so the shell
+    /// may hold a stale texture for it.
     pub(crate) dirty_while_hidden: bool,
     /// When the dirty slot of the style on screen is published again. `None`
     /// for a hidden style and for a clean slot.
@@ -235,6 +243,9 @@ pub(crate) struct StyleState {
     /// [`StylePersisted::key_uri`] of the last run, until `Started` decides
     /// whether the key is still the daemon's.
     pub(crate) saved_key_uri: Option<String>,
+    /// [`StylePersisted::key_uri_before`] of the last run, as long as
+    /// `saved_key_uri`.
+    pub(crate) saved_key_uri_before: Option<String>,
 }
 
 /// Where the daemon is in its life.
@@ -382,17 +393,30 @@ impl StyleState {
             bag,
             key: KeyState {
                 pause: saved.paused.then_some(Pause::ExternalChange),
+                handed_back: saved.handed_back,
                 ..KeyState::default()
             },
             dirty_while_hidden: saved.dirty_while_hidden,
             user_paused: saved.user_paused,
             history: saved.history,
             saved_key_uri: saved.key_uri,
+            saved_key_uri_before: saved.key_uri_before,
             ..StyleState::default()
         }
     }
 
     fn persisted(&self) -> StylePersisted {
+        // Before `Started` this run has not looked at the key yet.
+        let (key_uri, key_uri_before) = match self.key.landed_uri() {
+            Some(uri) => (
+                Some(uri.to_owned()),
+                self.key.value_before_write().map(str::to_owned),
+            ),
+            None => (
+                self.saved_key_uri.clone(),
+                self.saved_key_uri_before.clone(),
+            ),
+        };
         StylePersisted {
             current: self.current.clone(),
             slot: self.slot,
@@ -407,12 +431,9 @@ impl StyleState {
             paused: self.key.is_paused_by_change(),
             user_paused: self.user_paused,
             history: self.history.clone(),
-            // Before `Started` this run has not looked at the key yet.
-            key_uri: self
-                .key
-                .landed_uri()
-                .map(str::to_owned)
-                .or(self.saved_key_uri.clone()),
+            key_uri,
+            key_uri_before,
+            handed_back: self.key.handed_back,
         }
     }
 }
@@ -526,6 +547,24 @@ impl Model {
         self.banned.remove(id)
     }
 
+    /// The banned id that `typed` names, as given or as status prints it.
+    pub(crate) fn resolve_banned(&self, typed: &ItemId) -> Result<ItemId, AmbiguousId> {
+        typed.resolve(&self.banned)
+    }
+
+    /// The id in `styles`' catalogs that `typed` names, as given or as
+    /// status prints it.
+    pub(crate) fn resolve_listed(
+        &self,
+        styles: &[Style],
+        typed: &ItemId,
+    ) -> Result<ItemId, AmbiguousId> {
+        let listed = styles
+            .iter()
+            .flat_map(|&style| self.catalogs[style].items().map(|item| &item.id));
+        typed.resolve(listed)
+    }
+
     pub(crate) fn is_banned(&self, id: &ItemId) -> bool {
         self.banned.contains(id)
     }
@@ -536,15 +575,16 @@ impl Model {
     }
 
     /// What `gpaperctl favorite` copies for `style`: the file of the image
-    /// on screen, named after its file or its URL. `None` when the style
-    /// shows nothing, or a remote image that no catalog holds any more.
+    /// on screen, named after its file or its URL (see [`remote_file_name`]).
+    /// `None` when the style shows nothing, or a remote image that no
+    /// catalog holds any more.
     ///
     /// A local image that no catalog holds is copied from its path, gone
     /// or not: the copy then fails with the I/O error.
     pub(crate) fn favorite(&self, style: Style) -> Option<Favorite> {
         let (source, origin) = self.shown_image(style)?;
         let name = match origin {
-            Some(Origin::Remote(remote)) => url_file_name(&remote.url),
+            Some(Origin::Remote(remote)) => remote_file_name(&remote.url, &source),
             Some(Origin::Local(_)) | None => path_file_name(&source),
         };
         Some(Favorite { source, name })
@@ -613,6 +653,23 @@ impl Model {
             ApplyMode::Slots => state.slot.map(|_| self.slot_uris[style].as_str()),
             ApplyMode::Uri => state.shown_uri.as_deref(),
         }
+    }
+
+    /// Whether this run pointed `style`'s key at another file than its slot,
+    /// and not back yet: the image of uri mode, after a reload to slots mode.
+    pub(crate) fn key_points_away_from_slot(&self, style: Style) -> bool {
+        let written = self.styles[style].key.written.as_deref();
+        written.is_some_and(|uri| uri != self.slot_uris[style])
+    }
+
+    /// Whether GNOME last reported `style`'s key to name another file than
+    /// its slot: the shell does not watch the slot then. `false` before the
+    /// first report.
+    pub(crate) fn key_names_other_file(&self, style: Style) -> bool {
+        let slot_uri = self.slot_uris[style].as_str();
+        self.gnome_keys
+            .as_ref()
+            .is_some_and(|keys| keys.uri(style) != Some(slot_uri))
     }
 
     /// Whether `style` has something for its key to name: a slot file, or
@@ -720,6 +777,12 @@ impl Model {
             return;
         };
         let saved_uri = state.saved_key_uri.take();
+        let saved_before = state.saved_key_uri_before.take();
+        // The last run's own value is gone: something else took the key
+        // while no daemon ran. A key that still holds the value from before
+        // the last write is that write cut off by a kill: it is owed again.
+        let taken_while_stopped = saved_uri.as_deref().is_some_and(|saved| saved != value)
+            && saved_before.as_deref() != Some(value);
         // What the daemon's own value of the key is: the slot URI, or in uri
         // mode the image URI that the last run wrote.
         let daemons_uri = slot_uri.clone().or(saved_uri);
@@ -727,12 +790,17 @@ impl Model {
         let key = &mut state.key;
         // Each is as if this run had written the daemon's value: a locked
         // key that names the slot, the key of a style that the last run left
-        // paused by an external change, and a user-paused key that holds the
-        // daemon's value. So a later change to the key, or its return, is
-        // noticed. A user-paused key that holds anything else is the user's,
-        // as after `Restore`.
+        // paused by an external change, a user-paused key that holds the
+        // daemon's value, and a key that something else took while no daemon
+        // ran. So a change to the key, or its return, is noticed. A taken key
+        // that names this run's value already has nothing to undo. A
+        // user-paused key that holds anything else is the user's. So is a
+        // key that the last run's `Restore` handed back, whatever it holds:
+        // a pick of the Settings tile may have put the slot URI back.
         let holds_daemons_uri = daemons_uri.as_deref() == Some(value);
-        let was_daemons = key.pause.is_some() || (user_paused && holds_daemons_uri);
+        let was_daemons = key.pause.is_some()
+            || (user_paused && holds_daemons_uri && !key.handed_back)
+            || (taken_while_stopped && !holds_daemons_uri);
         let is_locked_out = is_locked && slot_uri.as_deref() != Some(value);
         if was_daemons || (is_locked && !is_locked_out) {
             key.written = daemons_uri;
@@ -786,12 +854,14 @@ impl Model {
 
     /// When `style`'s dirty slot is published again. `None` when nothing is
     /// planned, and while it cannot be done: the slot file is missing or
-    /// busy, or the style is paused and shows something else anyway.
+    /// busy, or the style is paused or its key names another file, and the
+    /// shell shows something else anyway.
     pub(crate) fn refresh_deadline(&self, style: Style) -> Option<SystemTime> {
         let state = &self.styles[style];
         let is_slot_shown = self.config.general.apply_mode == ApplyMode::Slots
             && state.slot.is_some()
             && state.key.pause.is_none()
+            && !self.key_names_other_file(style)
             && !self.awaits_config;
         state
             .refresh_due
@@ -837,11 +907,23 @@ impl Model {
             .min()
     }
 
+    /// When the next change is due, as status shows it: like
+    /// [`Model::next_rotation`], but a slot refresh in flight hides no
+    /// deadline. The refresh puts the same image back, and status would
+    /// show no next change for as long as its copy takes.
+    fn shown_next_change(&self) -> Option<SystemTime> {
+        Style::ALL
+            .into_iter()
+            .filter(|&style| self.shows_deadline(style))
+            .filter_map(|style| self.deadline(style))
+            .min()
+    }
+
     pub(crate) fn status(&self) -> Status {
         Status {
             visible: self.visible,
             current: PerStyle::from_fn(|style| self.styles[style].current.clone()),
-            next_change: self.next_rotation(),
+            next_change: self.shown_next_change(),
             paused: PerStyle::from_fn(|style| self.pauses(style).first().copied()),
         }
     }
@@ -869,7 +951,7 @@ impl Model {
             version: STATUS_VERSION,
             visible: self.visible,
             next_change: self
-                .next_rotation()
+                .shown_next_change()
                 .and_then(since_epoch)
                 .map(|since| since.as_secs()),
             styles: PerStyle::from_fn(|style| self.style_report(style)),
@@ -1273,11 +1355,17 @@ impl Model {
     /// there is another image to rotate to. A style whose key waits for a tick has one even with no
     /// image to rotate to.
     fn awaits_deadline(&self, style: Style) -> bool {
+        self.shows_deadline(style) && !self.styles[style].is_refreshing
+    }
+
+    /// Whether status shows `style`'s deadline: as
+    /// [`Model::awaits_deadline`], with a slot refresh in flight.
+    fn shows_deadline(&self, style: Style) -> bool {
         let state = &self.styles[style];
         let has_a_tick =
             self.has_other_candidate(style) || state.key.reassert == Some(Reassert::AtNextTick);
         let is_paused = state.is_paused() || self.is_held_by_lock();
-        !is_paused && self.is_running(style) && !state.is_busy() && has_a_tick
+        !is_paused && self.is_running(style) && state.rotation.is_none() && has_a_tick
     }
 
     pub(crate) fn has_other_candidate(&self, style: Style) -> bool {
@@ -1408,6 +1496,18 @@ fn url_file_name(url: &Url) -> String {
     url.path_segments()
         .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
         .map_or_else(|| FALLBACK_FILE_NAME.to_owned(), str::to_owned)
+}
+
+/// The name of a copy of `url`'s image whose cached blob is `blob`: the
+/// URL's file name, with the blob's extension when the name has none. The
+/// blob is named after the format that was sniffed, and the scanner lists a
+/// file only by its extension, so the copy can rotate from `favorites_dir`.
+fn remote_file_name(url: &Url, blob: &Path) -> String {
+    let name = url_file_name(url);
+    match (Path::new(&name).extension(), blob.extension()) {
+        (None, Some(extension)) => format!("{name}.{}", extension.to_string_lossy()),
+        _ => name,
+    }
 }
 
 /// The name of a copy whose source names no file: a URL such as

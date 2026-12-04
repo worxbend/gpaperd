@@ -9,8 +9,9 @@
 //! redirect to a `file:` URL stands in for a refused scheme change.
 
 use std::fs;
+use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpaperd_core::event::FetchOutcome;
@@ -21,6 +22,7 @@ use gpaperd_daemon::fetch::{
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tracing::subscriber::DefaultGuard;
 use url::Url;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -34,6 +36,45 @@ const HTML: &str = "<!DOCTYPE html><html><body>Please log in to the Wi-Fi</body>
 
 /// Body limit of the test client, so that oversize needs only a few KiB.
 const TEST_MAX_BODY: u64 = 4096;
+/// Bytes of log that one test keeps.
+const MAX_LOG_BYTES: usize = 1 << 20;
+
+/// What the fetcher logs on the test's thread. `#[tokio::test]` runs on one
+/// thread, so every line of the fetch lands here.
+#[derive(Clone, Default)]
+struct LogBook {
+    lines: Arc<Mutex<Vec<u8>>>,
+}
+
+impl LogBook {
+    fn collect_this_threads_log(&self) -> DefaultGuard {
+        let book = self.clone();
+        let collector = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || book.clone())
+            .finish();
+        tracing::subscriber::set_default(collector)
+    }
+
+    fn text(&self) -> String {
+        let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&lines).into_owned()
+    }
+}
+
+impl io::Write for LogBook {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        if lines.len() < MAX_LOG_BYTES {
+            lines.extend_from_slice(line);
+        }
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 struct Harness {
     _dir: TempDir,
@@ -384,9 +425,14 @@ async fn status_404_and_410_mark_gone_and_keep_the_stale_blob() {
             .await;
         serve(&server, "/a.png", ResponseTemplate::new(status)).await;
         let blob = harness.stored(&url).await;
+        let log = LogBook::default();
+        let _log = log.collect_this_threads_log();
 
         assert_eq!(harness.fetcher.fetch(&url).await, FetchOutcome::Gone);
         assert_eq!(harness.fetcher.fetch(&url).await, FetchOutcome::Gone);
+
+        let text = log.text();
+        assert!(text.contains("the cached copy stays"), "{status}: {text}");
 
         let meta = harness.cache.meta(&url).await.unwrap().unwrap();
         assert!(meta.gone, "{status}");
@@ -402,11 +448,19 @@ async fn gone_without_a_cached_copy_records_it() {
     serve(&server, "/a.png", ResponseTemplate::new(404)).await;
     let harness = Harness::new();
     let url = url_on(&server, "/a.png");
+    let log = LogBook::default();
+    let _log = log.collect_this_threads_log();
 
     assert_eq!(harness.fetcher.fetch(&url).await, FetchOutcome::Gone);
 
-    assert!(harness.cache.meta(&url).await.unwrap().unwrap().gone);
+    let meta = harness.cache.meta(&url).await.unwrap().unwrap();
+    assert!(meta.gone);
+    // check-config prints this text, and the docs quote it.
+    assert_eq!(meta.last_error.as_deref(), Some("HTTP 404 Not Found"));
     assert!(harness.cache.load().unwrap().is_empty());
+    let text = log.text();
+    assert!(text.contains("nothing cached"), "{text}");
+    assert!(!text.contains("cached copy stays"), "{text}");
 }
 
 #[tokio::test]
@@ -835,6 +889,8 @@ async fn status_401_and_403_keep_the_blob_and_do_not_retry() {
             .await;
         serve(&server, "/a.png", ResponseTemplate::new(status)).await;
         let blob = harness.stored(&url).await;
+        let log = LogBook::default();
+        let guard = log.collect_this_threads_log();
 
         assert_eq!(
             harness.fetcher.fetch(&url).await,
@@ -842,6 +898,9 @@ async fn status_401_and_403_keep_the_blob_and_do_not_retry() {
             "{status}"
         );
 
+        drop(guard);
+        let text = log.text();
+        assert!(text.contains("the cached copy stays"), "{status}: {text}");
         let meta = harness.cache.meta(&url).await.unwrap().unwrap();
         assert!(!meta.gone, "{status}");
         assert_eq!(meta.blob, Some(blake3_name(PNG, "png")), "{status}");
@@ -888,11 +947,17 @@ async fn configured_literal_reserved_address_is_not_fetched() {
     serve(&server, "/a.png", image(PNG)).await;
     let harness = Harness::new();
     let literal = Url::parse(&format!("{}/a.png", server.uri())).unwrap();
+    let log = LogBook::default();
+    let guard = log.collect_this_threads_log();
 
     assert_eq!(
         harness.fetcher.fetch(&literal).await,
         FetchOutcome::NotModified
     );
+    drop(guard);
+    let text = log.text();
+    assert!(text.contains("nothing cached"), "{text}");
+    assert!(!text.contains("cached copy stays"), "{text}");
 
     let error = harness
         .cache

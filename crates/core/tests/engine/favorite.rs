@@ -118,6 +118,21 @@ fn favorite_of_a_remote_image_copies_its_blob_named_after_the_url() {
 }
 
 #[test]
+fn favorite_of_an_extensionless_url_takes_the_blob_extension() {
+    let picsum = "https://picsum.photos/1920/1080";
+    let remote = blob(picsum, 1);
+    let config = with_favorites(remote_config(&[picsum], &[]));
+    let mut world = World::new(init(config, &[], &["/d/a.jpg"]));
+    world.start(at(0), Style::Light);
+    world.run(at(0), cache_loaded(std::slice::from_ref(&remote)));
+
+    let trace = world.ask(at(10), 1, Command::Favorite(StyleTarget::Light));
+
+    let source = remote.blob.to_str().expect("a UTF-8 blob path");
+    assert_eq!(saved(&trace), [vec![favorite(source, "1080.jpg")]]);
+}
+
+#[test]
 fn favorite_of_a_url_without_a_path_segment_is_named_image() {
     let root = "https://example.com/";
     let remote = blob(root, 1);
@@ -129,7 +144,7 @@ fn favorite_of_a_url_without_a_path_segment_is_named_image() {
     let trace = world.ask(at(10), 1, Command::Favorite(StyleTarget::Light));
 
     let source = remote.blob.to_str().expect("a UTF-8 blob path");
-    assert_eq!(saved(&trace), [vec![favorite(source, "image")]]);
+    assert_eq!(saved(&trace), [vec![favorite(source, "image.jpg")]]);
 }
 
 #[test]
@@ -191,7 +206,8 @@ fn favorite_after_restore_fails_and_copies_nothing() {
 
     assert!(saved(&trace).is_empty());
     let reply = Reply::Failed(
-        "the light background key holds your own wallpaper; run gpaperctl resume".to_owned(),
+        "the light background key was handed back by gpaperctl restore; run gpaperctl resume"
+            .to_owned(),
     );
     assert_eq!(the_reply(&trace), &reply);
 }

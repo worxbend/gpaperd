@@ -868,8 +868,14 @@ impl<G: GnomePort, C: Clock> Interpreter<G, C> {
 
     fn publish_later(&self, style: Style, item: ItemId, path: PathBuf, link: LinkPolicy) {
         let slot = self.paths.slot(style);
+        let thumbnails = self.paths.thumbnails_dir.clone();
         let write = tokio::task::spawn_blocking(move || {
-            slots::publish(&path, &slot, link).map_err(|error| error.to_string())
+            let write = slots::publish(&path, &slot, link).map_err(|error| error.to_string())?;
+            if let Err(error) = slots::forget_thumbnails(&slot, &thumbnails) {
+                // The wallpaper changed: only Settings' preview lags.
+                tracing::debug!(reason = %error, "slot thumbnail not deleted");
+            }
+            Ok(write)
         });
         self.answer_later(write, move |result| Event::Published {
             style,

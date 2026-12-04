@@ -3,7 +3,8 @@
 //! The command runs with no shell. Its stdin is `/dev/null`; its stdout and
 //! stderr are the daemon's, which is the journal under systemd. The event
 //! loop never waits for it: a task of its own reaps each child, and logs a
-//! non-zero exit. The daemon does not kill a run that outlives it.
+//! non-zero exit. The daemon itself never kills a run; under systemd,
+//! stopping the unit ends runs still in its control group.
 
 use std::ffi::OsString;
 use std::process::Stdio;
@@ -12,20 +13,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpaperd_core::event::{HookEvent, HookRun};
+use gpaperd_core::style::PerStyle;
 use tokio::process::{Child, Command};
 
-/// The shortest time between two warnings about runs of one event kind
-/// that overlap.
+use crate::fetch;
+
+/// The shortest time between two warnings about overlapping runs of one
+/// event kind and style. `switched` runs share one count for both styles.
 pub const OVERLAP_WARNING_PERIOD: Duration = Duration::from_secs(60);
 
 /// Starts the runs of `on_change` and keeps count of those still running.
 #[derive(Default)]
 pub struct Hooks {
-    changed: Overlap,
+    // One rotation can publish both styles at once, so each style's
+    // changed runs are counted apart; a switch starts a single run.
+    changed: PerStyle<Overlap>,
     switched: Overlap,
 }
 
-/// The runs of one event kind that are still running.
+/// The runs of one event kind, and for `changed` one style, that are
+/// still running.
 #[derive(Default)]
 struct Overlap {
     running: Arc<AtomicUsize>,
@@ -73,8 +80,8 @@ impl Drop for RunningCount {
 
 impl Hooks {
     /// Starts `run` and returns at once. A run whose earlier one of the
-    /// same event kind still runs starts all the same. `now` dates the
-    /// warning about that.
+    /// same event kind and style still runs starts all the same. `now`
+    /// dates the warning about that.
     ///
     /// A failure to start is logged, and so is a non-zero exit, with the
     /// program and the status. The environment is never logged.
@@ -83,7 +90,7 @@ impl Hooks {
     /// reaper waits for `SIGCHLD`.
     pub fn run(&mut self, run: HookRun, now: Instant) {
         let overlap = match run.event {
-            HookEvent::Changed => &mut self.changed,
+            HookEvent::Changed => &mut self.changed[run.style],
             HookEvent::Switched => &mut self.switched,
         };
         overlap.warn_when_busy(run.event, now);
@@ -131,10 +138,13 @@ fn command(run: &HookRun) -> Command {
 
 fn environment(run: &HookRun) -> Vec<(&'static str, OsString)> {
     let visible = if run.visible { "1" } else { "0" };
+    // Redacted like the log and status, so a hook that passes the id on
+    // does not leak URL credentials or query tokens.
+    let id = fetch::loggable(&run.item).into_owned();
     let mut variables = vec![
         ("GPAPERD_EVENT", OsString::from(run.event.as_str())),
         ("GPAPERD_STYLE", OsString::from(run.style.as_str())),
-        ("GPAPERD_ID", OsString::from(run.item.as_str())),
+        ("GPAPERD_ID", OsString::from(id)),
         ("GPAPERD_VISIBLE", OsString::from(visible)),
     ];
     if let Some(path) = &run.path {

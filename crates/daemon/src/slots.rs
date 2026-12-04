@@ -182,6 +182,39 @@ pub fn file_uri(path: &Path) -> io::Result<String> {
         })
 }
 
+/// Thumbnail sizes of the freedesktop thumbnail spec, plus the folder
+/// where GNOME's thumbnailer notes the files it failed on.
+const THUMBNAIL_FOLDERS: [&str; 5] = [
+    "normal",
+    "large",
+    "x-large",
+    "xx-large",
+    "fail/gnome-thumbnail-factory",
+];
+
+/// Deletes the cached thumbnails of `slot` in `thumbnails_dir`, so GNOME
+/// Settings draws its tile from the new image. Blocking I/O.
+///
+/// A thumbnail is named after the MD5 of the file's URI and is checked
+/// against the file's mtime in whole seconds. A linked slot keeps the
+/// mtime of its image, and images copied in at once share one second: the
+/// old thumbnail would pass the check and show the previous image.
+///
+/// # Errors
+///
+/// The first failure to delete a thumbnail; a missing one is no failure.
+pub fn forget_thumbnails(slot: &Path, thumbnails_dir: &Path) -> io::Result<()> {
+    let uri = glib::filename_to_uri(slot, None).map_err(io::Error::other)?;
+    let name = format!(
+        "{}.png",
+        glib::compute_checksum_for_string(glib::ChecksumType::Md5, &uri)
+            .ok_or_else(|| io::Error::other("no MD5 checksum"))?
+    );
+    THUMBNAIL_FOLDERS
+        .iter()
+        .try_for_each(|folder| remove_if_present(&thumbnails_dir.join(folder).join(&name)))
+}
+
 /// Sets `slots_dir` to mode `0700`, then deletes the temp files (`.*.tmp-*`)
 /// that a crashed publish left in it. A missing directory has nothing to
 /// sweep. Blocking I/O.
@@ -224,6 +257,34 @@ mod tests {
     use gpaperd_core::event::Method;
 
     use super::*;
+
+    #[test]
+    fn forget_thumbnails_deletes_the_slot_thumbnail_of_every_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumbnails = dir.path().join("thumbnails");
+        // MD5 of "file:///home/u/slots/light", as GNOME names the file.
+        let name = "b6afe40941dc399c13fd385d147b82a0.png";
+        let other = thumbnails.join("large/other.png");
+        for folder in THUMBNAIL_FOLDERS {
+            fs::create_dir_all(thumbnails.join(folder)).unwrap();
+            fs::write(thumbnails.join(folder).join(name), "png").unwrap();
+        }
+        fs::write(&other, "png").unwrap();
+
+        forget_thumbnails(Path::new("/home/u/slots/light"), &thumbnails).unwrap();
+
+        for folder in THUMBNAIL_FOLDERS {
+            assert!(!thumbnails.join(folder).join(name).exists(), "{folder}");
+        }
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn forget_thumbnails_without_a_cache_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        forget_thumbnails(Path::new("/home/u/slots/light"), &dir.path().join("none")).unwrap();
+    }
 
     fn write_source(dir: &Path, name: &str, content: &str) -> PathBuf {
         let path = dir.join(name);

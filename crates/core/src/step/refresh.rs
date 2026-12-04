@@ -11,12 +11,15 @@ use crate::style::Style;
 impl Turn<'_> {
     /// Plans the refresh of the slot on screen when it is dirty, for
     /// [`HIDDEN_REFRESH_DELAY`] from now. A hidden slot's refresh is put off
-    /// until its style is shown.
+    /// until its style is shown, and so is the refresh of a slot that GNOME
+    /// does not report its key to name: until the key lands on it.
     pub(super) fn plan_refresh(&mut self) {
         let due = self.now.checked_add(HIDDEN_REFRESH_DELAY);
         for style in Style::ALL {
+            let is_watched = !self.model.key_names_other_file(style);
             let state = &mut self.model.styles[style];
-            let is_stale_on_screen = style == self.model.visible && state.dirty_while_hidden;
+            let is_stale_on_screen =
+                style == self.model.visible && is_watched && state.dirty_while_hidden;
             state.refresh_due = due.filter(|_| is_stale_on_screen);
         }
     }
@@ -49,9 +52,13 @@ impl Turn<'_> {
         // stale, so the mark stays for the next time the style is shown. A
         // refresh planned meanwhile means the style left the screen and came
         // back: the write may have landed unwatched, so mark and plan stay.
+        // A key that GNOME reports elsewhere did not watch the write either.
+        let is_unwatched = self.model.key_names_other_file(style);
+        let state = &mut self.model.styles[style];
         if let Ok(write) = result {
             state.slot = Some(write.slot);
-            state.dirty_while_hidden = style != self.model.visible || state.refresh_due.is_some();
+            state.dirty_while_hidden =
+                style != self.model.visible || state.refresh_due.is_some() || is_unwatched;
             self.persist();
         } else {
             state.refresh_due = None;

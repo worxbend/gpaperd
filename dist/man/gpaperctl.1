@@ -1,4 +1,4 @@
-.TH GPAPERCTL 1 2026-11-27 "gpaperd 0.1.1" "User Commands"
+.TH GPAPERCTL 1 2026-12-04 "gpaperd 0.2.0" "User Commands"
 .SH NAME
 gpaperctl \- control a running gpaperd
 .SH SYNOPSIS
@@ -48,6 +48,12 @@ call
 .B Unban(id)
 and
 .BR Favorite(style) .
+.BR set ,
+.BR ban ,
+.B unban
+and
+.B favorite
+need gpaperd 0.2.0 or newer.
 .SH COMMANDS
 .TP
 .B next
@@ -68,7 +74,9 @@ replaces goes into the history, so
 returns to it, and a pause stays as it is.
 .I IMAGE
 is a local file, made absolute and canonical against the current
-directory, or a remote URL as the config lists it.
+directory, or a remote URL as the config lists it or as
+.B status
+prints it.
 It must be in the sources of each style meant; otherwise the command fails
 with
 .B org.freedesktop.DBus.Error.InvalidArgs
@@ -94,10 +102,13 @@ The ban is saved and survives a restart.
 No file is deleted or moved.
 A style left without another image follows
 .BR empty_style :
-it shows the other style's image, or with
+it rotates through the other style's images, or with
 .B keep\-current
 keeps the banned image on screen, and the command fails while the ban
 stays.
+In a style that rotates through the other style's images,
+.B ban
+bans the image it borrowed from the other style.
 A style that shows nothing, whose background key is missing or locked,
 or that is paused by an outside key change or by
 .BR restore ,
@@ -112,10 +123,10 @@ Lift the ban of
 the path or URL as
 .B status
 lists it.
-A URL with credentials or a query string must be typed as the config
-lists it, since
 .B status
-does not print those parts.
+does not print the credentials, query string or fragment of a URL.
+When two banned URLs differ only in those parts, give the URL as the
+config lists it.
 The image is in rotation again, as a new file is.
 An
 .I ID
@@ -127,7 +138,11 @@ Copy the image on screen in each style meant into
 .B favorites_dir
 of the config, which is created when missing.
 The copy keeps the image's file name; a remote image is named after the
-last path segment of its URL.
+last path segment of its URL, with the image's extension added when that
+segment has none, so
+.I .../1920/1080
+is saved as
+.IR 1080.jpg .
 A file that is there already is never replaced: the copy gets a numeric
 suffix, such as
 .IR day\-1.jpg .
@@ -146,6 +161,24 @@ The pause is saved and survives a restart of the daemon.
 End a pause by
 .B gpaperctl
 and a pause that an external key change caused; that key is written back.
+With the default
+.BR "\-\-style visible" ,
+it also ends the other style's pause when
+.B restore
+or an external key change caused it, so one
+.B resume
+undoes
+.B restore
+or a wallpaper picked in Settings.
+A style paused with
+.B pause \-\-style
+stays paused until a
+.B resume
+names it, or until a plain
+.B resume
+after a later
+.BR restore ,
+which replaces that pause.
 A style whose change is overdue rotates at once; any other keeps its
 deadline.
 .TP
@@ -161,8 +194,10 @@ Revalidate every remote image now.
 Write back the background keys the user had before
 .B gpaperd
 first wrote them, and pause both styles.
+This replaces a wallpaper picked in Settings since then.
+A plain
 .B resume
-hands the keys back to
+hands both keys back to
 .BR gpaperd .
 A key that an administrator locked stays as it is: every other key is
 written back, and the command fails naming the locked keys.
@@ -197,16 +232,35 @@ Print the daemon's JSON document as it is sent:
 .BR version ,
 .BR visible ,
 .B next_change
-(Unix seconds or null), and per style
+(Unix seconds or null),
+.B styles
+and
+.BR banned ,
+the list of banned ids.
+.B styles.light
+and
+.B styles.dark
+each hold
 .BR current ,
 .BR paused ,
 .BR items ,
 .B usable
 and
-.BR bad ,
-then
-.BR banned ,
-the list of banned ids.
+.BR bad .
+.B paused
+is a list, empty while the style rotates, of any of
+.BR user ,
+.BR external\-change ,
+.BR locked\-key ,
+.B no\-key
+and
+.BR screen\-locked .
+.B bad
+is a list of
+.B {\(dqid\(dq, \(dqreason\(dq}
+objects, where
+.B reason
+is readable text.
 Remote ids are printed without credentials, query string or fragment.
 .TP
 .BR \-h ", " \-\-help
@@ -227,6 +281,15 @@ cannot be found, or the daemon reported an error: for example a
 .B favorite
 without
 .BR favorites_dir .
+When the daemon does not answer in time, the command may still have been
+carried out: check
+.B gpaperctl status
+before running
+.BR ban ,
+.B next
+or
+.B set
+again.
 With
 .BR "apply_mode = \(dquri\(dq" ,
 .BR next ,
@@ -245,12 +308,13 @@ A usage error, such as an unknown command or style.
 .EX
 gpaperctl next \-\-style both
 gpaperctl pause \-\-style dark
-gpaperctl set \-\-style both ~/Pictures/Wallpapers/lake.jpg
+gpaperctl set \-\-style light ~/Pictures/Wallpapers/light/lake.jpg
 gpaperctl ban
 gpaperctl unban /home/me/Pictures/Wallpapers/grey.jpg
 gpaperctl favorite \-\-style both
 gpaperctl status
 gpaperctl status \-\-json | jq .styles.light.current
+gpaperctl status \-\-json | jq \-r '.styles[].bad[] | "\e(.id): \e(.reason)"'
 .EE
 .RE
 .SH SEE ALSO

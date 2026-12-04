@@ -5,13 +5,14 @@ use std::time::{Duration, SystemTime};
 
 use gpaperd_core::catalog::FileId;
 use gpaperd_core::config::Config;
+use gpaperd_core::control::{Command, Reply};
 use gpaperd_core::event::{Effect, Event, Method, SlotWrite};
 use gpaperd_core::step::{HIDDEN_REFRESH_DELAY, step};
 use gpaperd_core::style::Style;
 
 use crate::support::{
-    CLOCK_CHANGED, DEADLINE, World, alphabetical, armed, at, id, probed, published, republished,
-    running_world, switch_to, two_folders, two_folders_with,
+    CLOCK_CHANGED, DEADLINE, World, alphabetical, armed, at, control, id, probed, published,
+    republished, running_world, switch_to, the_reply, two_folders, two_folders_with,
 };
 
 /// The instant at which a slot is refreshed after a switch at `switch_secs`.
@@ -63,6 +64,41 @@ fn the_refresh_clears_the_mark_and_saves_the_new_inode() {
     assert!(!saved.dirty_while_hidden);
     assert_eq!(saved.slot, world.slots.dark);
     assert!(at_refresh.contains(&Effect::Persist));
+}
+
+/// The next change that `gpaperctl status` reports at `now`, as request
+/// `n`. Nothing that is in flight is answered.
+fn next_change_in_status(world: &mut World, now: SystemTime, n: u64) -> Option<u64> {
+    let trace = step(&mut world.model, now, control(n, Command::Status));
+    let Reply::Status(report) = the_reply(&trace) else {
+        panic!("expected a status");
+    };
+    report.next_change
+}
+
+#[test]
+fn status_keeps_the_next_change_while_a_refresh_is_in_flight() {
+    let mut world = running_world();
+    world.run(at(300), switch_to(Style::Dark));
+    let at_switch = next_change_in_status(&mut world, at(300), 1);
+    let refreshed = Event::Republished {
+        style: Style::Dark,
+        result: Ok(SlotWrite {
+            method: Method::Copy,
+            slot: FileId { dev: 2, ino: 99 },
+        }),
+    };
+
+    let at_refresh = step(&mut world.model, refresh_after(300), DEADLINE);
+    let in_flight = next_change_in_status(&mut world, refresh_after(300), 2);
+    world.run(refresh_after(300), refreshed);
+    let after = next_change_in_status(&mut world, refresh_after(300), 3);
+
+    assert_eq!(republished(&at_refresh), [Style::Dark]);
+    let dark_deadline = at(1200).duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    assert_eq!(at_switch, Some(dark_deadline.as_secs()));
+    assert_eq!(in_flight, at_switch);
+    assert_eq!(after, at_switch);
 }
 
 #[test]

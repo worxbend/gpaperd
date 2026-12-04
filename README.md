@@ -46,8 +46,8 @@ every slide's texture, and the order is fixed when the file is generated.
 - Wall-clock deadlines on a `timerfd`: correct across suspend and clock
   changes, and no polling.
 - When something else changes the wallpaper, gpaperd pauses by default.
-  Settings lists a **gpaperd rotation** tile; picking it hands the
-  wallpaper back to gpaperd.
+  Settings lists a tile with your current gpaperd images (no caption,
+  usually the last one); picking it hands the wallpaper back to gpaperd.
 - The config file reloads on change, symlinked dotfiles included.
 - Optional pause while the screen is locked (`pause_when_locked`).
 - Ban an image you are tired of (`gpaperctl ban`), or copy one you like into
@@ -58,11 +58,18 @@ every slide's texture, and the order is fixed when the file is generated.
 
 ## Install
 
-The [user guide](docs/USER_GUIDE.md) walks through installing, starting,
-configuring and removing gpaperd.
+New here? The [quickstart](docs/QUICKSTART.md) gets a rotating wallpaper
+running in about ten minutes. The [user guide](docs/USER_GUIDE.md) walks
+through installing, starting, configuring and removing gpaperd in full.
+
+These docs need gpaperd 0.2.0 or newer. `set`, `ban`, `unban`,
+`favorite`, `on_change`, `favorites_dir`, intervals over 1h and the
+Settings tile are not in older releases.
 
 Install from the newest GitHub release (x86_64 or aarch64, glibc 2.39+;
-no root needed). Save the script and read it, then run it:
+no root needed). It needs GNOME 49 or newer with glycin-loaders 2.x, so
+Ubuntu 24.04 and Debian 13 are not supported (see below). Save the script
+and read it, then run it:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/worxbend/gpaperd/main/scripts/install.sh
@@ -83,10 +90,15 @@ Build dependencies: a Rust toolchain with edition 2024 (developed on
 and fontconfig. On Debian or Ubuntu:
 `apt install pkg-config libglib2.0-dev libseccomp-dev libfontconfig-dev`.
 
-At run time gpaperd needs a GNOME session. To decode images in their sandbox
-it needs the glycin loaders and `bwrap`, which gnome-shell 51 itself uses.
-Both are required: without them every image is refused as
+At run time gpaperd needs a GNOME 49 or newer session. To decode images in
+their sandbox it needs the glycin loaders 2.x and `bwrap`, which gnome-shell
+51 itself uses. Both are required: without them every image is refused as
 `file is incomplete`, and the log warns `glycin cannot decode in its sandbox`.
+`ls /usr/share/glycin-loaders/2+/conf.d/` must list `.conf` files (`2+` is
+the literal folder name). If only `0+` or `1+` exists, the loaders are too
+old and every image is refused. Ubuntu 24.04 and Debian 13 ship such
+loaders. The release archives are built on Ubuntu 24.04 for its glibc
+only.
 
 From the workspace root:
 
@@ -151,7 +163,7 @@ has every key with a comment. The full reference is `gpaperd.toml(5)`.
 | `picture_options` | unset | `wallpaper`, `centered`, `scaled`, `stretched`, `zoom` or `spanned`. Unset leaves GNOME's value, but `none` becomes `zoom` |
 | `on_external_change` | `"pause"` | `"pause"`, `"reassert-next-tick"` or `"reassert-now"` (written back after 1 s; more than 3 changes a minute pauses) |
 | `rotate_hidden` | `false` | Also rotate the style that is not on screen |
-| `empty_style` | `"use-other-style"` | A style with no usable image shows the other style's image, or `"keep-current"` |
+| `empty_style` | `"use-other-style"` | A style with no usable image rotates through the other style's images, on its own interval, or `"keep-current"` |
 | `remote_refresh` | `"startup"` | Revalidate URLs once per start, every duration of at least `1h` (e.g. `"24h"`), or `"never"` |
 | `link` | `true` | Fill slots by hardlink or reflink when possible. `false` always copies |
 | `apply_mode` | `"slots"` | `"slots"` replaces two slot files and offers them as a tile in Settings. `"uri"` writes each image's URI to the keys, and removes that tile |
@@ -163,8 +175,11 @@ has every key with a comment. The full reference is `gpaperd.toml(5)`.
 ### Hook command
 
 `on_change = ["program", "arg", …]` runs with no shell. A bare program name
-is looked up in `PATH`; a path must be absolute or start with `~/`. Only the
-program gets `~` expanded; the arguments are passed as written. The daemon
+is looked up in the systemd user manager's `PATH`
+(`systemctl --user show-environment`), which usually lacks `~/.local/bin`
+and `~/bin`; give such a program as a `~/` path. A path must be absolute or
+start with `~/`. Only the program gets `~` expanded; the arguments are
+passed as written. The daemon
 does not wait for it: stdin is `/dev/null`, stdout and stderr go to the
 journal. It runs when:
 
@@ -182,12 +197,13 @@ GNOME reports the new key.
 | --- | --- |
 | `GPAPERD_EVENT` | `changed` (a style shows another image) or `switched` (light/dark switch) |
 | `GPAPERD_STYLE` | `light` or `dark`: the style that changed, or the one now on screen |
-| `GPAPERD_ID` | The image's id, as `gpaperctl status` prints it |
+| `GPAPERD_ID` | The image's id, as `gpaperctl status` prints it (URL credentials and query removed) |
 | `GPAPERD_PATH` | The image's own file: the local file, or the cached download of a URL. Never the slot. Unset when the download is no longer known |
 | `GPAPERD_VISIBLE` | `1` when that style is on screen, else `0` |
 
-A run that starts while an earlier run for the same event is still running
-starts anyway; the daemon logs at most one warning a minute about that. A
+A run that starts while an earlier run for the same event and style is
+still running starts anyway; the daemon logs at most one warning a minute
+about that. A
 command that cannot start, or exits with a non-zero status, is logged with
 its program and status.
 
@@ -211,15 +227,19 @@ its program and status.
 A table takes exactly one of `dir`, `file` or `url`.
 `~`, `$VAR` and `${VAR}` are expanded. An undefined variable is an error.
 Inside a directory only these extensions count: `jpg jpeg png webp jxl avif
-heic heif tif tiff bmp gif qoi`. A file reached by two paths counts once.
+heic heif tif tiff bmp gif qoi`. SVG is not supported. A file reached by
+two paths counts once.
 
 ### Checking a config in CI
 
 `gpaperd check-config [--config FILE]` parses the file, resolves its paths
 and scans every source. It does not touch GNOME, the session bus, the slots,
 the state file or the cache. It prints one line per source: the image files
-found by name, or for a URL whether a cached copy exists. It exits 0 when
-the file is valid, 66 when the file is missing, and 78 when it is invalid
+found by name, or for a URL whether a cached copy exists and the last
+download error, such as
+`remote, not cached (last error: HTTP 404 Not Found)`. It warns about an
+`on_change` program given as a path that is missing or not executable. It
+exits 0 when the file is valid, 66 when the file is missing, and 78 when it is invalid
 (the message gives line and column). A source that does not exist yet is
 only reported, not an error.
 
@@ -251,22 +271,29 @@ gpaperctl restore                                      put the original wallpape
 gpaperctl status   [--json]                            what is shown, the next change, catalog sizes, pauses, bans
 ```
 
-`--style` defaults to `visible`, the style on screen. `set` takes a local
-file, resolved against the current directory, or a URL as the config lists
-it. The image must be in the sources of each style meant, or nothing
-changes. It restarts the interval, keeps a pause, and `previous` goes back
+`--style` defaults to `visible`, the style on screen. A bare `resume` also
+ends the other style's pause when `restore` or an external change caused
+it; a style paused with `pause --style` stays paused, unless a `restore`
+came after it. `set` takes a local file, resolved against the current
+directory, or a URL as the config lists it or as `status` prints it. The
+image must be in the sources of each style meant, or nothing
+changes, so `--style both` needs the image in both styles' sources. It
+restarts the interval, keeps a pause, and `previous` goes back
 from it.
 
 `ban` takes the image on screen out of rotation in both styles for good,
 and rotates the style as `next` does. Bans are saved in the state file;
 `status` lists them, and `unban <id>` takes one back, with the id as
-`status` prints it (a URL with credentials or a query as the config lists
-it). No `next`, `previous`, `set` or rotation shows a banned image. A style
+`status` prints it. When two URLs differ only in the credentials or query
+that `status` leaves out, give the URL as the config lists it. No `next`, `previous`, `set` or rotation shows a banned image. A style
 left without another image follows `empty_style`; with `keep-current` the
-banned image stays on screen and `ban` fails, but the ban holds.
+banned image stays on screen and `ban` fails, but the ban holds. In a style
+that borrows the other style's images, `ban` bans the borrowed image.
 
 `favorite` copies the image on screen into `favorites_dir`: a local file
-under its own name, a remote image under the last path segment of its URL.
+under its own name, a remote image under the last path segment of its URL,
+with the image's extension added when that segment has none
+(`.../1920/1080` is saved as `1080.jpg`).
 An existing file is never replaced; the copy gets a suffix such as
 `day-1.jpg`. Without `favorites_dir` it fails.
 
@@ -295,8 +322,10 @@ Each path follows the matching `XDG_*_HOME` variable when it is set.
 ## Troubleshooting
 
 - **The wallpaper never changes.** Run `gpaperctl status`. A style marked
-  `paused: external change` means something else set the wallpaper; run
-  `gpaperctl resume`, or pick the **gpaperd rotation** tile in Settings.
+  `paused: external change` means something else set the wallpaper; a pick
+  in Settings pauses both styles. Run `gpaperctl resume`, or pick gpaperd's
+  tile in Settings: it has no caption, shows your current images and is
+  usually the last one.
   If status shows rotations but the screen does not change, slot
   reloading does not work on your GNOME release: set
   `apply_mode = "uri"`.
@@ -311,15 +340,19 @@ Each path follows the matching `XDG_*_HOME` variable when it is set.
 - **`paused: locked key`.** An administrator locked the background key on
   another value. gpaperd only rotates a style whose locked key already points
   at its slot. A lock added or lifted while gpaperd runs is followed at once.
-- **Images listed as bad.** `gpaperctl status --json` gives each reason. HEIC
-  and JPEG XL need the matching glycin loader.
+- **Images listed as bad.** `gpaperctl status --json` gives each reason:
+  `gpaperctl status --json | jq -r '.styles[].bad[] | "\(.id): \(.reason)"'`.
+  HEIC and JPEG XL need the matching glycin loader.
+- **A URL is never shown.** `gpaperd check-config` prints its last download
+  error.
 - **A folder on NFS, SMB or FUSE updates late.** Those are polled every 5
   minutes. Set `poll = "1m"` on the `dir` source for a shorter period.
 - **The log mentions `fs.inotify.max_user_watches`.** The inotify watch
   limit was hit, so that source is polled. Raise the sysctl and restart
   gpaperd to get instant updates again.
 - **Undo everything.** `gpaperctl restore` writes back the keys you had
-  before gpaperd first ran and pauses rotation. Then disable the unit.
+  before gpaperd first ran, even over a wallpaper picked in Settings
+  since, and pauses rotation. Then disable the unit.
   A key an administrator locked stays as it is: restore writes the others
   and fails, naming the locked keys.
 

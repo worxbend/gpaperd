@@ -6,6 +6,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -115,12 +116,33 @@ impl Config {
     /// the offending key or value in `text`.
     pub fn parse(text: &str, ctx: &ParseContext<'_>) -> Result<Config, ConfigError> {
         let raw: RawConfig = toml::from_str(text).map_err(|err| {
-            let offset = err.span().map_or(0, |span| span.start);
-            ConfigError::locate(text, offset, err.message())
+            let span = err.span().unwrap_or(0..0);
+            let message = duplicate_key_message(text, span.clone(), err.message())
+                .unwrap_or_else(|| err.message().to_owned());
+            ConfigError::locate(text, span.start, message)
         })?;
         raw.resolve(ctx)
             .map_err(|invalid| ConfigError::locate(text, invalid.offset, invalid.message))
     }
+}
+
+/// Names the repeated table or key, because the toml crate says only
+/// "duplicate key" and a user who appended a snippet with its own `[general]`
+/// cannot tell what to merge. `None` for every other message.
+fn duplicate_key_message(text: &str, span: Range<usize>, message: &str) -> Option<String> {
+    if message != "duplicate key" {
+        return None;
+    }
+    let name = text.get(span.clone())?.trim();
+    let is_header = text
+        .get(..span.start)?
+        .trim_end_matches([' ', '\t'])
+        .ends_with('[');
+    Some(if is_header {
+        format!("`{name}` is defined twice: put these keys under the first `[{name}]`")
+    } else {
+        format!("`{name}` is set twice in one table: keep one line")
+    })
 }
 
 /// What [`Config::parse`] needs from the outside world.
@@ -298,7 +320,7 @@ pub enum ExternalChangePolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EmptyStylePolicy {
-    /// Its slot follows the other style's current image.
+    /// It picks from the other style's images, on its own interval.
     #[default]
     UseOtherStyle,
     /// Its slot is left as it is.
@@ -1304,6 +1326,27 @@ order = "random"
             err.to_string(),
             format!("line 3, column 12: {}", err.message)
         );
+    }
+
+    #[test]
+    fn table_defined_twice_names_the_table() {
+        let err = parse("[general]\ninterval=\"15m\"\n\n[general]\ninterval=\"1d\"\n")
+            .expect_err("a table may be defined once");
+
+        assert_eq!(err.line, 4);
+        assert!(err.message.contains("`general`"), "{}", err.message);
+        assert!(err.message.contains("twice"), "{}", err.message);
+        assert!(err.message.contains("first `[general]`"), "{}", err.message);
+    }
+
+    #[test]
+    fn key_set_twice_names_the_key() {
+        let err = parse("[general]\ninterval=\"15m\"\ninterval=\"1d\"\n")
+            .expect_err("a key may be set once");
+
+        assert_eq!(err.line, 3);
+        assert!(err.message.contains("`interval`"), "{}", err.message);
+        assert!(err.message.contains("twice"), "{}", err.message);
     }
 
     #[test]

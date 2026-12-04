@@ -284,6 +284,23 @@ fn cache_remote_image(cache_home: &Path, url: &Url) {
     });
 }
 
+/// Writes the `meta.toml` that a `404` on the first fetch of `url` leaves:
+/// gone, with its error and no blob.
+fn record_gone_remote(cache_home: &Path, url: &Url) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("build a runtime");
+    let cache = Cache::new(cache_home.join("gpaperd/remote"));
+    let meta = Meta {
+        last_error: Some("HTTP 404 Not Found".to_owned()),
+        gone: true,
+        ..Meta::new(url.clone())
+    };
+    runtime
+        .block_on(cache.record(url, &meta))
+        .expect("write the meta");
+}
+
 /// How an unlistable cache path is undone.
 enum CacheLock {
     /// Mode `000`. Drop restores `755`.
@@ -595,4 +612,112 @@ fn unreadable_remote_cache_is_a_failure() {
         before,
         "check-config changed a guarded dir"
     );
+}
+
+#[test]
+fn gone_remote_shows_its_last_error() {
+    let sandbox = Sandbox::new();
+    let url = Url::parse("https://img.test/walls/gone.png").expect("a URL");
+    record_gone_remote(sandbox.cache.path(), &url);
+    sandbox.write_default_config("[light]\nsources = [\"https://img.test/walls/gone.png\"]\n");
+
+    let output = sandbox.check_config(&[]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(
+        report.contains(
+            "https://img.test/walls/gone.png: remote, not cached (last error: HTTP 404 Not Found)\n"
+        ),
+        "{report}"
+    );
+}
+
+#[test]
+fn private_address_is_reported_as_never_fetched() {
+    let sandbox = Sandbox::new();
+    sandbox.write_default_config("[light]\nsources = [\"http://192.168.1.1/x.jpg\"]\n");
+
+    let output = sandbox.check_config(&[]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(
+        report.contains("http://192.168.1.1/x.jpg: remote, not fetched: private address\n"),
+        "{report}"
+    );
+}
+
+/// Pins what the quickstart's one-folder snippet relies on: a plain folder
+/// source does not look into `light/` and `dark/`, a recursive one does.
+#[test]
+fn only_a_recursive_folder_finds_images_in_its_subfolders() {
+    let sandbox = Sandbox::new();
+    let walls = sandbox.home.path().join("Pictures/Wallpapers");
+    for relative in ["light/a.png", "dark/b.png"] {
+        let image = walls.join(relative);
+        fs::create_dir_all(image.parent().expect("a parent")).expect("create the folder");
+        fs::write(&image, TINY_PNG).expect("write the picture");
+    }
+    sandbox.write_default_config(
+        r#"
+[light]
+sources = [{ dir = "~/Pictures/Wallpapers", recursive = true }]
+
+[dark]
+sources = ["~/Pictures/Wallpapers"]
+"#,
+    );
+
+    let output = sandbox.check_config(&[]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = stdout(&output);
+    let walls = walls.display();
+    assert!(
+        report.contains(&format!("light:\n  {walls}: 2 images\n")),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!("dark:\n  {walls}: 0 images\n")),
+        "{report}"
+    );
+}
+
+/// Only a path is checked: a bare name is looked up in the daemon's `PATH`,
+/// which check-config cannot see.
+#[test]
+fn an_on_change_program_that_cannot_run_is_a_warning() {
+    let sandbox = Sandbox::new();
+    let bin = sandbox.home.path().join("bin");
+    fs::create_dir_all(bin.join("a-directory")).expect("create the bin dir");
+    fs::write(bin.join("not-executable"), "#!/bin/sh\n").expect("write the hook");
+    let home = sandbox.home.path().display();
+    let cases = [
+        (
+            "~/bin/missing",
+            Some("No such file or directory (os error 2)"),
+        ),
+        ("~/bin/a-directory", Some("is a directory")),
+        ("~/bin/not-executable", Some("is not executable")),
+        ("no-such-gpaperd-hook", None),
+    ];
+    for (program, problem) in cases {
+        sandbox.write_default_config(&format!(
+            "[general]\non_change = [{program:?}]\n\n[light]\nsources = []\n"
+        ));
+
+        let output = sandbox.check_config(&[]);
+
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let report = stdout(&output);
+        match problem {
+            Some(problem) => {
+                let path = program.replacen('~', &home.to_string(), 1);
+                let expected = format!("warning: on_change program {path}: {problem}\n");
+                assert!(report.contains(&expected), "{program}: {report}");
+            }
+            None => assert!(!report.contains("warning"), "{program}: {report}"),
+        }
+    }
 }

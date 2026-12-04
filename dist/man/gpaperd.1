@@ -1,4 +1,4 @@
-.TH GPAPERD 1 2026-11-27 "gpaperd 0.1.1" "User Commands"
+.TH GPAPERD 1 2026-12-04 "gpaperd 0.2.0" "User Commands"
 .SH NAME
 gpaperd \- rotate GNOME light and dark wallpapers
 .SH SYNOPSIS
@@ -95,6 +95,8 @@ uses.
 A second instance finds the name owned, tells systemd it is ready, so that a
 .B Type=notify
 unit simply goes inactive instead of being restarted, and exits 0.
+Under systemd it first waits up to 15 seconds for the name, so that a
+restart whose old process is slow to die still ends with one running.
 .SH COMMANDS
 .TP
 .B check\-config
@@ -209,8 +211,9 @@ The config file; see
 The slot files the background keys point at.
 .TP
 .I $XDG_DATA_HOME/gnome\-background\-properties/gpaperd.xml
-gpaperd's tile in the wallpaper picker of GNOME Settings, named
-\(lqgpaperd rotation\(rq.
+gpaperd's tile in the wallpaper picker of GNOME Settings.
+Settings shows it without a caption, usually last.
+The tile needs gpaperd 0.2.0 or newer.
 Written at start and when a reload changes
 .B apply_mode
 or
